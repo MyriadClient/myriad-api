@@ -337,6 +337,27 @@ export class LibraryStore {
 		return r && { sha256: String(r.sha256), data: Buffer.from(r.data) };
 	}
 
+	/** Every kept jar's first bytes (enough to tell under which storage key it's sealed), without loading the jars. */
+	storedJarHeads(): { listingId: string; version: string; sha256: string; head: Buffer }[] {
+		return (this.db.prepare("SELECT listing_id, version, sha256, substr(data, 1, 13) AS head FROM library_jars").all() as Row[])
+			.map(r => ({ listingId: String(r.listing_id), version: String(r.version), sha256: String(r.sha256), head: Buffer.from(r.head as Uint8Array) }));
+	}
+
+	/** Every player's content key, as stored (the same, for keys). */
+	storedContentKeys(): { listingId: string; version: string; uuid: string; key: Buffer }[] {
+		return (this.db.prepare("SELECT listing_id, version, uuid, key FROM library_delivery_keys").all() as Row[])
+			.map(r => ({ listingId: String(r.listing_id), version: String(r.version), uuid: String(r.uuid), key: Buffer.from(r.key as Uint8Array) }));
+	}
+
+	/** Forgets a player's content key of a release (one that no longer opens), so a fresh one is made at their next download. */
+	dropContentKey(listingId: string, version: string, uuid: string): void {
+		this.db.prepare("DELETE FROM library_delivery_keys WHERE listing_id = ? AND version = ? AND uuid = ?").run(listingId, version, uuid);
+	}
+
+	restoreContentKey(listingId: string, version: string, uuid: string, key: Buffer): void {
+		this.db.prepare("UPDATE library_delivery_keys SET key = ? WHERE listing_id = ? AND version = ? AND uuid = ?").run(key, listingId, version, uuid);
+	}
+
 	claimSourceToken(id: number, now: number): boolean {
 		return Number(this.db.prepare("UPDATE library_submissions SET token_issued = 1, updated_at = ? WHERE id = ? AND token_issued = 0").run(now, id).changes) === 1;
 	}

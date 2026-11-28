@@ -11,13 +11,20 @@ import type { CheckRun, GitHub } from "../src/library/github.ts";
 import { createLibrary } from "../src/library/library.ts";
 import { canonicalCode, type Mojang, serverIdFor } from "../src/library/accounts.ts";
 import {
-	acceptedBytes, inviteBytes, type InviteRequest, keyCertBytes, listingBytes, privateKey, releaseBytes, sha256Hex, signer, signWith, snapshotBytes, versionBytes, yankBytes, type Listing,
+	acceptedBytes, inviteBytes, type InviteRequest, keyCertBytes, type Lease, leaseBytes, leaseCertBytes, listingBytes, privateKey, releaseBytes, revocationsBytes, sha256Hex, type Sig, signer, signWith, snapshotBytes,
+	verify, versionBytes, yankBytes, type Listing,
 } from "../src/library/statements.ts";
+import { LEASE_LIFE, openSealed, unwrapLease } from "../src/library/delivery.ts";
 import { hashKey } from "../src/codes.ts";
+import { jarAad, vaultFrom } from "../src/library/vault.ts";
 import { migrate, SCHEMA_VERSION } from "../src/migrate.ts";
 
 const key = (n: number) => privateKey(`ed25519-private:${Buffer.alloc(32, n).toString("base64url")}`);
-const ROOT = key(1), LISTING = key(2), VERSION = key(3), INDEX = key(4), DEV = key(5), OTHER = key(7);
+const ROOT = key(1), LISTING = key(2), VERSION = key(3), INDEX = key(4), DEV = key(5), OTHER = key(7), LEASE = key(8);
+const LEASE_KEY = `ed25519-private:${Buffer.alloc(32, 8).toString("base64url")}`;
+/** The lease key's certificate, as the API is configured with it. */
+const STORAGE = "5a".repeat(32), STORAGE_2 = "c3".repeat(32);
+const leaseCert = (notAfter = 1_900_000_000, by = ROOT) => JSON.stringify({ notAfter, signatures: [signWith(by, leaseCertBytes(LEASE.publicText, notAfter))] });
 const ADMIN = "admin-token-aaaaaaaaaaaaaaaaaaaa", OPEN = "open-builder-token-aaaaaaaaaaaaa", CLOSED = "closed-builder-token-aaaaaaaaaaa";
 const SECRET = "webhook-secret";
 const MYRIAD_OWNER = 999;
@@ -51,13 +58,12 @@ class FakeMojang implements Mojang {
 	}
 }
 
-function setup(over: Partial<LibraryConfig> = {}) {
+function setup(over: Partial<LibraryConfig> = {}, store = new Store(":memory:")) {
 	let clock = 1_800_000_000_000;
 	const now = () => clock;
-	const store = new Store(":memory:");
 	const github = new FakeGitHub();
 	const config: LibraryConfig = {
-		indexKey: `ed25519-private:${Buffer.alloc(32, 4).toString("base64url")}`,
+		indexKey: `ed25519-private:${Buffer.alloc(32, 4).toString("base64url")}`, leaseKey: LEASE_KEY, leaseCert: leaseCert(), storageKey: STORAGE,
 		adminTokenSha256: hashKey(ADMIN), builderOpenTokenSha256: hashKey(OPEN), builderClosedTokenSha256: hashKey(CLOSED),
 		webhookSecret: SECRET, builderOpenRepo: "MyriadClient/myriad-builder", builderClosedRepo: "MyriadClient/myriad-builder-private",
 		myriadOwnerId: MYRIAD_OWNER, deployHook: undefined, rootKeys: [ROOT.publicText], submissionsPerDay: 20, ...over,
@@ -503,6 +509,31 @@ async function inviteOnly(app: App, library: ReturnType<typeof setup>["library"]
 	assert.equal((await putJar(app, "closed-addon", "1.0.0", jar)).status, 200);
 }
 
+const SEALED = "/v1/library/private/closed-addon/1.0.0/sealed", LEASE_PATH = "/v1/library/private/closed-addon/1.0.0/lease";
+type LeaseAnswer = { lease: Lease; signatures: Sig[]; cert: { key: string; role: string; notAfter: number; signatures: Sig[] } };
+
+/** Gives `token`'s player a grant on closed-addon with a fresh single-use code. */
+async function grant(app: App, now: () => number, token: string) {
+	const code = `myr-${Array.from({ length: 27 }, () => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[Math.floor(Math.random() * 32)]).join("")}`;
+	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "create", codeSha256: sha256Hex(canonicalCode(code)!), uses: 1, notAfter: Math.floor(now() / 1000) + 3600 }, now()))).status, 200);
+	assert.equal((await req(app, "POST", "/v1/library/redeem", { code }, token)).status, 200);
+}
+
+async function sealedOf(app: App, token: string) {
+	const res = await req(app, "GET", SEALED, undefined, token);
+	assert.equal(res.status, 200);
+	return Buffer.from(await res.arrayBuffer());
+}
+
+async function leaseOf(app: App, token: string) {
+	const res = await req(app, "POST", LEASE_PATH, undefined, token);
+	assert.equal(res.status, 200);
+	assert.equal(res.headers.get("cache-control"), "no-store");
+	return await res.json() as LeaseAnswer;
+}
+
+const leaseStatus = async (app: App, token?: string) => (await req(app, "POST", LEASE_PATH, undefined, token)).status;
+
 let nonces = 0;
 function invite(r: Partial<InviteRequest> & { action: InviteRequest["action"] }, at: number, by = DEV) {
 	const request: InviteRequest = { id: "closed-addon", api: "https://api.myriadclient.dev", issued: Math.floor(at / 1000), nonce: `nonce-${String(nonces++).padStart(20, "0")}`, ...r };
@@ -599,7 +630,7 @@ test("redeeming grants access once per code use, and only the right account down
 	const jar = Buffer.alloc(1000, 7);
 	await inviteOnly(app, library, jar);
 	const token = await signIn(app, mojang);
-	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, token)).status, 403, "no grant yet");
+	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 403, "no grant yet");
 
 	const code = "myr-abcde-fghij-klmno-pqrst-uvwxy-z2";
 	const one = invite({ action: "create", codeSha256: sha256Hex(canonicalCode(code)!), uses: 1, notAfter: Math.floor(now() / 1000) + 3600 }, now());
@@ -613,24 +644,27 @@ test("redeeming grants access once per code use, and only the right account down
 	const alex = await signIn(app, mojang, { id: "fedcba9876543210fedcba9876543210", name: "Alex" });
 	assert.equal((await req(app, "POST", "/v1/library/redeem", { code }, alex)).status, 404, "a single-use code is spent");
 
-	const got = await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, token);
+	const got = await req(app, "GET", SEALED, undefined, token);
 	assert.equal(got.status, 200);
 	assert.equal(got.headers.get("cache-control"), "no-store");
-	assert.deepEqual(Buffer.from(await got.arrayBuffer()), jar);
-	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, alex)).status, 403, "another account");
+	const sealed = Buffer.from(await got.arrayBuffer());
+	assert.ok(!sealed.includes(jar.subarray(0, 64)), "never the plain jar");
+	const { lease } = await leaseOf(app, token);
+	assert.deepEqual(openSealed(sealed, unwrapLease(lease, token), lease), jar, "and exactly the jar once it's open");
+	assert.equal((await req(app, "GET", SEALED, undefined, alex)).status, 403, "another account");
 
 	assert.equal((await putJar(app, "closed-addon", "1.0.0", Buffer.alloc(1000, 8))).status, 422, "only the listed jar is kept");
 
 	const revoke = invite({ action: "revoke-grant", uuid: PLAYER.id }, now());
 	assert.equal((await req(app, "POST", "/v1/library/invites", revoke)).status, 200);
-	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, token)).status, 403, "a revoked grant");
+	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 403, "a revoked grant");
 
 	// A revoke sticks: another live code doesn't bring the player back, only the developer does.
 	const many = "myr-" + "E".repeat(27);
 	await req(app, "POST", "/v1/library/invites", invite({ action: "create", codeSha256: sha256Hex(canonicalCode(many)!), uses: 20, notAfter: Math.floor(now() / 1000) + 3600 }, now()));
 	assert.equal((await req(app, "POST", "/v1/library/redeem", { code: many }, token)).status, 404, "a revoked player can't redeem back in");
 	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "restore-grant", uuid: PLAYER.id }, now()))).status, 200);
-	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, token)).status, 200, "restored by the developer");
+	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 200, "restored by the developer");
 
 	// A request signed for another server never counts here.
 	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "list", api: "https://staging.example" }, now()))).status, 400);
@@ -665,12 +699,12 @@ test("downloads are capped per player per version per day, however many at once,
 	const code = `myr-${"F".repeat(27)}`;
 	await req(app, "POST", "/v1/library/invites", invite({ action: "create", codeSha256: sha256Hex(canonicalCode(code)!), uses: 1, notAfter: Math.floor(now() / 1000) + 3600 }, now()));
 	assert.equal((await req(app, "POST", "/v1/library/redeem", { code }, token)).status, 200);
-	const burst = await Promise.all(Array.from({ length: 15 }, () => req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, token)));
+	const burst = await Promise.all(Array.from({ length: 15 }, () => req(app, "GET", SEALED, undefined, token)));
 	const codes = burst.map(r => r.status);
 	assert.equal(codes.filter(c => c === 200).length, 10, codes.join(","));
 	assert.equal(codes.filter(c => c === 429).length, 5);
 	const again = await signIn(app, mojang);
-	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, again)).status, 429, "a new session is the same player");
+	assert.equal((await req(app, "GET", SEALED, undefined, again)).status, 429, "a new session is the same player");
 	assert.equal((library.store.db.prepare("SELECT COUNT(*) AS n FROM library_downloads").get() as { n: number }).n, 10, "only what reached the player");
 });
 
@@ -682,7 +716,7 @@ test("a private release isn't handed out until the maintainer uploads its jar", 
 	const code = `myr-${"M".repeat(27)}`;
 	await req(app, "POST", "/v1/library/invites", invite({ action: "create", codeSha256: sha256Hex(canonicalCode(code)!), uses: 1, notAfter: Math.floor(now() / 1000) + 3600 }, now()));
 	await req(app, "POST", "/v1/library/redeem", { code }, token);
-	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, token)).status, 503);
+	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 503);
 	assert.equal((library.store.db.prepare("SELECT COUNT(*) AS n FROM library_downloads").get() as { n: number }).n, 0, "not counted");
 });
 
@@ -768,8 +802,8 @@ test("revoking a leaked code can take every grant it made, and only those", asyn
 	const list = await (await req(app, "POST", "/v1/library/invites", invite({ action: "list" }, now()))).json() as { id: number }[];
 	const res = await req(app, "POST", "/v1/library/invites", invite({ action: "revoke-all", invite: list[0]!.id }, now()));
 	assert.deepEqual(await res.json(), { ok: true, grantsRevoked: 1 });
-	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, steve)).status, 403, "the leaked code's player is out");
-	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, alex)).status, 200, "another code's player isn't");
+	assert.equal((await req(app, "GET", SEALED, undefined, steve)).status, 403, "the leaked code's player is out");
+	assert.equal((await req(app, "GET", SEALED, undefined, alex)).status, 200, "another code's player isn't");
 	assert.equal((await req(app, "POST", "/v1/library/redeem", { code: leaked }, alex)).status, 404, "the code is dead");
 	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "revoke-all", invite: 9999 }, now()))).status, 404);
 });
@@ -784,7 +818,8 @@ test("an invite-only listing needs its releases repository private, by state as 
 	// GitHub's "publicized" event was missed, but a later event carried the repository's state.
 	library.store.putRepo({ id: 103, installationId: 5, ownerId: 200, fullName: "dev/secret-releases", private: false }, 1);
 	assert.equal((await req(app, "GET", "/v1/library/addons/closed-addon")).status, 404);
-	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, token)).status, 403, "nothing served as invite-only");
+	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 503, "nothing served as invite-only (a player with a grant is told to wait)");
+	assert.equal((await req(app, "GET", SEALED, undefined, await signIn(app, mojang, ALEX))).status, 403, "and anyone else has no access");
 	// And approving it as invite-only is refused while its releases are public.
 	const l = listingDoc({ id: "closed-addon", repoId: 101, source: "closed", downloadRepoId: 103, revision: 2 });
 	assert.equal((await req(app, "POST", "/v1/library/approvals", { ...l, doc: { ...l.doc, access: "invite" } }, ADMIN)).status, 422);
@@ -802,14 +837,14 @@ test("only the maintainer uploads a private jar, and only the one a signed invit
 	await req(app, "POST", "/v1/library/approvals", listingDoc(), ADMIN);
 	assert.equal((await putJar(app, "good-addon", "1.0.0", jar)).status, 404, "public listings' jars stay on GitHub");
 	assert.equal((await putJar(app, "closed-addon", "1.0.0", jar)).status, 200, "the same jar again is fine");
-	assert.deepEqual(library.store.jar("closed-addon", "1.0.0")?.data, jar);
+	assert.deepEqual(vaultFrom(STORAGE)!.open(library.store.jar("closed-addon", "1.0.0")!.data, jarAad("closed-addon", "1.0.0", sha256Hex(jar))), jar, "kept under the storage key");
 });
 
 test("made-up session tokens from one address are cut off before they're looked up", async () => {
 	const { app } = setup();
 	const from = { "x-forwarded-for": "7.7.7.7" };
 	let last = 0;
-	for (let i = 0; i < 125; i++) last = (await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, `myr_s_${"a".repeat(43)}`, from)).status;
+	for (let i = 0; i < 125; i++) last = (await req(app, "GET", SEALED, undefined, `myr_s_${"a".repeat(43)}`, from)).status;
 	assert.equal(last, 429);
 	assert.equal((await req(app, "POST", "/v1/library/redeem", { code: "x" }, `myr_s_${"a".repeat(43)}`, from)).status, 429, "redeem shares the limit");
 });
@@ -823,6 +858,374 @@ test("a session ends 90 days after it was made, however much it's used", async (
 	}
 	advance(3 * 24 * 3600_000);
 	assert.equal((await req(app, "GET", "/v1/auth/session", undefined, token)).status, 401);
+});
+
+// ---- invite-only delivery: sealed jars and leases -----------------------------------------------------------------
+
+const ALEX = { id: "fedcba9876543210fedcba9876543210", name: "Alex" };
+
+test("the plain jar is never served: the old route is gone, even for a player with a grant", async () => {
+	const { app, library, mojang, now } = setup();
+	const jar = Buffer.alloc(1000, 7);
+	await inviteOnly(app, library, jar);
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	const res = await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, token);
+	assert.equal(res.status, 410);
+	assert.ok(!Buffer.from(await res.arrayBuffer()).includes(jar.subarray(0, 64)));
+});
+
+test("a sealed jar opens only with a lease for that player, release and session", async () => {
+	const { app, library, mojang, now } = setup();
+	const jar = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 251));
+	await inviteOnly(app, library, jar);
+	const steve = await signIn(app, mojang), alex = await signIn(app, mojang, ALEX);
+	await grant(app, now, steve);
+	await grant(app, now, alex);
+	const sealed = await sealedOf(app, steve);
+	assert.equal(sealed.subarray(0, 5).toString("ascii"), "MYRS1");
+	const { lease } = await leaseOf(app, steve);
+	const contentKey = unwrapLease(lease, steve);
+	assert.deepEqual(openSealed(sealed, contentKey, lease), jar);
+
+	// Another player's copy and lease are their own: neither opens the other's.
+	const theirs = await sealedOf(app, alex), theirLease = (await leaseOf(app, alex)).lease;
+	assert.equal(theirLease.uuid, ALEX.id);
+	assert.throws(() => openSealed(theirs, contentKey, theirLease), "Steve's key on Alex's copy");
+	assert.throws(() => openSealed(sealed, unwrapLease(theirLease, alex), lease), "Alex's key on Steve's copy");
+	assert.throws(() => unwrapLease(lease, alex), "Steve's lease with Alex's session");
+
+	// The same player signed in elsewhere has another session: the first lease doesn't open with it, a lease of its own does.
+	const laptop = await signIn(app, mojang);
+	assert.throws(() => unwrapLease(lease, laptop), "another session's token");
+	assert.deepEqual(openSealed(sealed, unwrapLease((await leaseOf(app, laptop)).lease, laptop), lease), jar, "one copy, a lease per session");
+
+	// Nothing about a sealed jar or a lease can be changed or moved.
+	const flipped = Buffer.from(sealed);
+	flipped[200] ^= 1;
+	assert.throws(() => openSealed(flipped, contentKey, lease), "a flipped byte");
+	assert.throws(() => openSealed(sealed.subarray(0, sealed.length - 1), contentKey, lease), "cut short");
+	assert.throws(() => openSealed(sealed, contentKey, { ...lease, version: "1.0.1" }), "passed off as another version");
+	assert.throws(() => openSealed(sealed, contentKey, { ...lease, id: "other-addon" }), "passed off as another addon");
+	assert.throws(() => openSealed(sealed, contentKey, { ...lease, uuid: ALEX.id }), "passed off as another player's");
+	assert.throws(() => unwrapLease({ ...lease, uuid: ALEX.id }, steve), "a lease's key moved to another player");
+	assert.throws(() => unwrapLease({ ...lease, salt: "A".repeat(22) }, steve), "another salt");
+});
+
+test("a lease is signed by a lease key a root key certified, names the release, and lasts a week", async () => {
+	const { app, library, mojang, now } = setup();
+	const jar = Buffer.alloc(1000, 7);
+	await inviteOnly(app, library, jar);
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	await sealedOf(app, token);
+	const { lease, signatures, cert } = await leaseOf(app, token);
+	assert.deepEqual({ id: lease.id, version: lease.version, size: lease.size, sha256: lease.sha256, uuid: lease.uuid }, { id: "closed-addon", version: "1.0.0", size: 1000, sha256: sha256Hex(jar), uuid: PLAYER.id });
+	assert.equal(lease.issued, Math.floor(now() / 1000));
+	assert.equal(lease.expires - lease.issued, LEASE_LIFE);
+	assert.equal(LEASE_LIFE, 7 * 24 * 3600);
+	assert.equal(cert.key, LEASE.publicText);
+	assert.equal(cert.role, "lease");
+	assert.ok(signer(leaseCertBytes(cert.key, cert.notAfter), cert.signatures, [ROOT.publicText]), "the certificate is a root key's");
+	assert.ok(verify(leaseBytes(lease), signatures[0]!.sig, cert.key), "the lease is the lease key's");
+	// Its dates and its key are what's signed: a later expiry, another player or a swapped key isn't this lease.
+	assert.ok(!verify(leaseBytes({ ...lease, expires: lease.expires + 1 }), signatures[0]!.sig, cert.key));
+	assert.ok(!verify(leaseBytes({ ...lease, uuid: ALEX.id }), signatures[0]!.sig, cert.key));
+	assert.ok(!verify(leaseBytes({ ...lease, key: "A".repeat(80) }), signatures[0]!.sig, cert.key));
+	// No other key the API holds signs leases, and the lease key signs nothing else.
+	assert.ok(!verify(leaseBytes(lease), signatures[0]!.sig, INDEX.publicText));
+	assert.ok(!JSON.stringify((await index(app)).body).includes(LEASE.publicText), "the lease key isn't in the index");
+	// Nothing secret is kept beyond the content key: no token, no plain lease.
+	const rows = JSON.stringify(library.store.db.prepare("SELECT listing_id, version, uuid, created FROM library_delivery_keys").all());
+	assert.equal(rows, JSON.stringify([{ listing_id: "closed-addon", version: "1.0.0", uuid: PLAYER.id, created: now() }]));
+});
+
+test("a lease needs a session, a grant and a download, and a renewal is a new week", async () => {
+	const { app, library, mojang, now, advance } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	assert.equal(await leaseStatus(app), 401, "no session");
+	assert.equal(await leaseStatus(app, `myr_s_${"a".repeat(43)}`), 401, "a made-up session");
+	const token = await signIn(app, mojang);
+	assert.equal(await leaseStatus(app, token), 403, "no grant");
+	await grant(app, now, token);
+	assert.equal(await leaseStatus(app, token), 409, "nothing downloaded yet");
+	assert.equal((await req(app, "POST", "/v1/library/private/closed-addon/9.9.9/lease", undefined, token)).status, 404, "no such version");
+	assert.equal((await req(app, "POST", "/v1/library/private/good-addon/1.0.0/lease", undefined, token)).status, 403, "not an invite-only listing");
+	assert.equal((await req(app, "GET", LEASE_PATH, undefined, token)).status, 404, "only asked for with POST");
+	const sealed = await sealedOf(app, token);
+	const first = (await leaseOf(app, token)).lease;
+	advance(3 * 24 * 3600_000);
+	const second = (await leaseOf(app, token)).lease;
+	assert.equal(second.expires, first.expires + 3 * 24 * 3600, "counted from the renewal");
+	assert.deepEqual(openSealed(sealed, unwrapLease(second, token), second), Buffer.alloc(1000, 7), "the copy already downloaded still opens");
+	assert.equal((library.store.db.prepare("SELECT COUNT(*) AS n FROM library_downloads").get() as { n: number }).n, 1, "a lease isn't a download");
+	// A session that ended gets no more leases.
+	assert.equal((await req(app, "DELETE", "/v1/auth/session", undefined, token)).status, 200);
+	assert.equal(await leaseStatus(app, token), 401, "signed out");
+});
+
+test("a revoked grant gets no lease and no jar, and a restored one starts over with a new key", async () => {
+	const { app, library, mojang, now } = setup();
+	const jar = Buffer.alloc(1000, 7);
+	await inviteOnly(app, library, jar);
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	const old = await sealedOf(app, token);
+	const oldKey = unwrapLease((await leaseOf(app, token)).lease, token);
+	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "revoke-grant", uuid: PLAYER.id }, now()))).status, 200);
+	assert.equal(await leaseStatus(app, token), 403, "no renewal once revoked");
+	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 403);
+	assert.equal(await leaseStatus(app, await signIn(app, mojang)), 403, "signing in again doesn't help");
+	assert.equal((library.store.db.prepare("SELECT COUNT(*) AS n FROM library_delivery_keys").get() as { n: number }).n, 0, "the content key is forgotten");
+
+	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "restore-grant", uuid: PLAYER.id }, now()))).status, 200);
+	assert.equal(await leaseStatus(app, token), 409, "restored: download again first");
+	const fresh = await sealedOf(app, token);
+	const { lease } = await leaseOf(app, token);
+	assert.deepEqual(openSealed(fresh, unwrapLease(lease, token), lease), jar);
+	assert.throws(() => openSealed(fresh, oldKey, lease), "the old key opens nothing new");
+	assert.throws(() => openSealed(old, unwrapLease(lease, token), lease), "and the new lease doesn't open the old copy");
+});
+
+test("revoking a leaked code ends the leases of exactly the players it let in", async () => {
+	const { app, library, mojang, now } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	const leaked = `myr-${"J".repeat(27)}`, kept = `myr-${"K".repeat(27)}`;
+	for (const c of [leaked, kept]) await req(app, "POST", "/v1/library/invites", invite({ action: "create", codeSha256: sha256Hex(canonicalCode(c)!), uses: 10, notAfter: Math.floor(now() / 1000) + 3600 }, now()));
+	const steve = await signIn(app, mojang), alex = await signIn(app, mojang, ALEX);
+	assert.equal((await req(app, "POST", "/v1/library/redeem", { code: leaked }, steve)).status, 200);
+	assert.equal((await req(app, "POST", "/v1/library/redeem", { code: kept }, alex)).status, 200);
+	await sealedOf(app, steve);
+	await sealedOf(app, alex);
+	const list = await (await req(app, "POST", "/v1/library/invites", invite({ action: "list" }, now()))).json() as { id: number }[];
+	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "revoke-all", invite: list[0]!.id }, now()))).status, 200);
+	assert.equal(await leaseStatus(app, steve), 403);
+	assert.equal(await leaseStatus(app, alex), 200, "another code's player keeps theirs");
+	assert.deepEqual(library.store.db.prepare("SELECT uuid FROM library_delivery_keys").all().map(r => r.uuid), [ALEX.id]);
+});
+
+test("a paused listing, public releases or a yanked version get no lease, whatever the player holds", async () => {
+	const { app, library, mojang, now } = setup();
+	const jar = Buffer.alloc(1000, 7);
+	await inviteOnly(app, library, jar);
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	await sealedOf(app, token);
+	assert.equal(await leaseStatus(app, token), 200);
+
+	library.store.putRepo({ id: 103, installationId: 5, ownerId: 200, fullName: "dev/secret-releases", private: false }, 1);
+	assert.equal(await leaseStatus(app, token), 503, "its releases went public: no lease, but not a revoke either");
+	library.store.putRepo({ id: 103, installationId: 5, ownerId: 200, fullName: "dev/secret-releases", private: true }, 1);
+	assert.equal(await leaseStatus(app, token), 200);
+
+	const y = { id: "closed-addon", version: "1.0.0", sha256: sha256Hex(jar) };
+	assert.equal((await req(app, "POST", "/v1/library/approvals", { kind: "yank", doc: { ...y, signatures: [signWith(LISTING, yankBytes(y))] } }, ADMIN)).status, 200);
+	assert.equal(await leaseStatus(app, token), 404, "a yanked release isn't renewed");
+	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 404);
+
+	assert.equal((await req(app, "POST", "/v1/library/listings/closed-addon/pause", undefined, ADMIN)).status, 200);
+	assert.equal(await leaseStatus(app, token), 503, "paused: the player waits, keeping the lease they hold");
+	assert.equal(await leaseStatus(app, await signIn(app, mojang, ALEX)), 403, "while someone without a grant has no access");
+});
+
+test("without a lease key and a root key's certificate for it, nothing is handed out", async () => {
+	const tries: [string, Partial<LibraryConfig>][] = [
+		["no key", { leaseKey: undefined }],
+		["no certificate", { leaseCert: undefined }],
+		["a certificate no root key signed", { leaseCert: leaseCert(1_900_000_000, OTHER) }],
+		["a certificate for other dates than were signed", { leaseCert: JSON.stringify({ ...JSON.parse(leaseCert()), notAfter: 1_950_000_000 }) }],
+		["a certificate for another key", { leaseKey: `ed25519-private:${Buffer.alloc(32, 9).toString("base64url")}` }],
+		["not a certificate", { leaseCert: "{" }],
+		["an expired certificate", { leaseCert: leaseCert(1_700_000_000) }],
+	];
+	for (const [what, over] of tries) {
+		const { app, library, mojang, now } = setup(over);
+		await inviteOnly(app, library, Buffer.alloc(1000, 7));
+		const token = await signIn(app, mojang);
+		await grant(app, now, token);
+		assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 503, what);
+		assert.equal(await leaseStatus(app, token), 503, what);
+		assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.0", undefined, token)).status, 410, "and no plain jar instead");
+	}
+});
+
+test("no lease outlives the lease key's certificate, and none is issued in its last hour", async () => {
+	const start = 1_800_000_000;
+	const { app, library, mojang, now, advance } = setup({ leaseCert: leaseCert(start + 3 * 24 * 3600) });
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	await sealedOf(app, token);
+	const { lease, cert } = await leaseOf(app, token);
+	assert.equal(lease.expires, cert.notAfter, "three days, not seven");
+	advance(3 * 24 * 3600_000 - 30 * 60_000);
+	assert.equal(await leaseStatus(app, token), 503);
+	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 503);
+});
+
+test("leases are rate-limited per player, not per session", async () => {
+	const { app, library, mojang, now } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	await sealedOf(app, token);
+	for (let i = 0; i < 60; i++) assert.equal(await leaseStatus(app, token), 200);
+	assert.equal(await leaseStatus(app, token), 429);
+	assert.equal(await leaseStatus(app, await signIn(app, mojang)), 429, "a new session is the same player");
+});
+
+// ---- the storage key -----------------------------------------------------------------------------------------------
+
+const storedJar = (store: Store) => Buffer.from((store.db.prepare("SELECT data FROM library_jars").get() as { data: Uint8Array }).data);
+const storedKeys = (store: Store) => (store.db.prepare("SELECT uuid, key FROM library_delivery_keys ORDER BY uuid").all() as { uuid: string; key: Uint8Array }[])
+	.map(r => ({ uuid: r.uuid, key: Buffer.from(r.key) }));
+
+test("the database holds no plain invite-only jar and no plain content key", async () => {
+	const { app, library, mojang, now, store } = setup();
+	const jar = Buffer.concat([Buffer.from("PK\u0003\u0004"), Buffer.alloc(996, 7)]);
+	await inviteOnly(app, library, jar);
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	const sealed = await sealedOf(app, token);
+	const { lease } = await leaseOf(app, token);
+	const contentKey = unwrapLease(lease, token);
+	assert.deepEqual(openSealed(sealed, contentKey, lease), jar, "players still get the jar");
+
+	const kept = storedJar(store);
+	assert.ok(!kept.includes(jar.subarray(0, 64)), "the jar is stored encrypted");
+	assert.ok(!kept.subarray(0, 4).equals(Buffer.from("PK\u0003\u0004")), "not as a zip");
+	const keys = storedKeys(store);
+	assert.equal(keys.length, 1);
+	assert.ok(!keys[0]!.key.includes(contentKey), "the content key is stored encrypted");
+	// Nor is the storage key itself anywhere in the database.
+	const everything = JSON.stringify(store.db.prepare("SELECT * FROM library_jars").all()) + JSON.stringify(store.db.prepare("SELECT * FROM library_delivery_keys").all());
+	assert.ok(!everything.includes(STORAGE) && !kept.includes(Buffer.from(STORAGE, "hex")));
+});
+
+test("without a usable storage key no invite-only jar is kept or handed out", async () => {
+	for (const [what, storageKey] of [["no key", undefined], ["too short", "ab".repeat(31)], ["not hex", "zz".repeat(32)]] as const) {
+		const { app, library, mojang, now } = setup({ storageKey });
+		await ready(app);
+		await hook(app, "installation", installation([{ id: 101, full_name: "dev/closed-addon", private: true }, { id: 103, full_name: "dev/secret-releases", private: true }]));
+		const l = listingDoc({ id: "closed-addon", repoId: 101, source: "closed", downloadRepoId: 103 });
+		await req(app, "POST", "/v1/library/approvals", { ...l, doc: { ...l.doc, access: "invite" } }, ADMIN);
+		const jar = Buffer.alloc(1000, 7);
+		await req(app, "POST", "/v1/library/approvals", { kind: "version", doc: versionDoc("1.0.0", sha256Hex(jar), LISTING, DEV, "closed-addon") }, ADMIN);
+		assert.equal((await putJar(app, "closed-addon", "1.0.0", jar)).status, 503, `${what}: not kept`);
+		const token = await signIn(app, mojang);
+		await grant(app, now, token);
+		assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 503, `${what}: not handed out`);
+		assert.equal(await leaseStatus(app, token), 503, what);
+	}
+});
+
+test("an API started with another storage key hands out nothing it kept, rather than garbage", async () => {
+	const { app, library, mojang, now, store } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	await sealedOf(app, token);
+	const other = setup({ storageKey: STORAGE_2 }, store);
+	assert.equal((await req(other.app, "GET", SEALED, undefined, token)).status, 503, "the jar doesn't open");
+	assert.equal(await leaseStatus(other.app, token), 409, "nor the content key: it's forgotten, and the player downloads afresh");
+	assert.equal(storedKeys(store).length, 0);
+	assert.equal((await req(other.app, "GET", SEALED, undefined, token)).status, 503, "which still needs the jar to open");
+});
+
+test("a stored value moved to another row doesn't open there", async () => {
+	const { app, library, mojang, now, store } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	const steve = await signIn(app, mojang);
+	const alex = await signIn(app, mojang, ALEX);
+	for (const t of [steve, alex]) {
+		await grant(app, now, t);
+		await sealedOf(app, t);
+		await leaseOf(app, t);
+	}
+	// Steve's stored key copied over Alex's: it would open Steve's copy, so it opens nothing.
+	const [a, b] = storedKeys(store);
+	const steveKey = (a!.uuid === PLAYER.id ? a : b)!.key;
+	store.db.prepare("UPDATE library_delivery_keys SET key = ? WHERE uuid = ?").run(steveKey, ALEX.id);
+	assert.equal(await leaseStatus(app, alex), 409, "a key moved to another player opens nothing: it's forgotten");
+	assert.equal(await leaseStatus(app, steve), 200, "Steve's own still works");
+	const fresh = await sealedOf(app, alex);
+	const { lease } = await leaseOf(app, alex);
+	assert.deepEqual(openSealed(fresh, unwrapLease(lease, alex), lease), Buffer.alloc(1000, 7), "Alex downloads afresh with a key of their own");
+	assert.ok(!storedKeys(store).find(k => k.uuid === ALEX.id)!.key.equals(steveKey));
+
+	// A jar's stored bytes passed off as another release's.
+	assert.equal((await req(app, "POST", "/v1/library/approvals", { kind: "version", doc: versionDoc("1.0.1", sha256Hex(Buffer.alloc(1000, 7)), LISTING, DEV, "closed-addon") }, ADMIN)).status, 200);
+	store.db.prepare("INSERT INTO library_jars (listing_id, version, sha256, data, added) SELECT listing_id, '1.0.1', sha256, data, added FROM library_jars WHERE version = '1.0.0'").run();
+	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/1.0.1/sealed", undefined, steve)).status, 503);
+});
+
+test("plain jars from before the storage key, and values under an old key, are sealed again at start", async () => {
+	const { app, library, mojang, now, store } = setup();
+	const jar = Buffer.alloc(1000, 7);
+	await inviteOnly(app, library, jar);
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	const before = await sealedOf(app, token);
+	const contentKey = unwrapLease((await leaseOf(app, token)).lease, token);
+
+	// A key change: the old key still opens what it sealed, and the start seals it under the new one.
+	const moved = setup({ storageKey: STORAGE_2, storageKeyOld: STORAGE }, store);
+	const afterJar = storedJar(store), afterKey = storedKeys(store)[0]!.key;
+	assert.ok(setup({ storageKey: STORAGE_2 }, store), "the old key is no longer needed");
+	const { lease } = await leaseOf(moved.app, token);
+	assert.deepEqual(unwrapLease(lease, token), contentKey, "the same content key, so copies already downloaded still open");
+	assert.deepEqual(openSealed(before, contentKey, lease), jar);
+	const later = setup({ storageKey: STORAGE_2 }, store);
+	assert.equal((await req(later.app, "GET", SEALED, undefined, token)).status, 200, "served with the new key alone");
+	assert.ok(storedJar(store).equals(afterJar) && storedKeys(store)[0]!.key.equals(afterKey), "nothing sealed twice");
+
+	// A plain jar (kept by an API before the storage key) is sealed at the next start, and only if it is its row's jar.
+	store.db.prepare("UPDATE library_jars SET data = ?").run(jar);
+	setup({ storageKey: STORAGE_2 }, store);
+	assert.ok(!storedJar(store).equals(jar), "sealed");
+	assert.equal((await req(later.app, "GET", SEALED, undefined, token)).status, 200);
+	store.db.prepare("UPDATE library_jars SET data = ?").run(Buffer.alloc(1000, 8));
+	setup({ storageKey: STORAGE_2 }, store);
+	assert.ok(storedJar(store).equals(Buffer.alloc(1000, 8)), "a jar that isn't its row's is left alone");
+	assert.equal((await req(later.app, "GET", SEALED, undefined, token)).status, 503, "and isn't handed out");
+});
+
+test("a HEAD request for a sealed jar isn't a download", async () => {
+	const { app, library, mojang, now, store } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	assert.equal((await req(app, "HEAD", SEALED, undefined, token)).status, 404);
+	assert.equal((store.db.prepare("SELECT COUNT(*) AS n FROM library_downloads").get() as { n: number }).n, 0);
+	assert.equal(storedKeys(store).length, 0, "and no key was made for it");
+});
+
+test("once a root key revokes the lease key, no lease is signed with it", async () => {
+	const { app, library, mojang, now } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	await sealedOf(app, token);
+	assert.equal(await leaseStatus(app, token), 200);
+	const r = { seq: 1, keys: [LEASE.publicText] };
+	assert.equal((await req(app, "POST", "/v1/library/approvals", { kind: "revocations", doc: { ...r, signatures: [signWith(ROOT, revocationsBytes(r))] } }, ADMIN)).status, 200);
+	assert.equal(await leaseStatus(app, token), 503);
+	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 503);
+});
+
+/**
+ * Writes what a player's game receives (a sealed jar, its lease, the session it was issued to) for core's tests, which
+ * must read exactly what this API makes: `LEASE_FIXTURE=<file> npm test`.
+ */
+test("the game's fixture is made by this API's own code", { skip: !process.env.LEASE_FIXTURE }, async () => {
+	const { app, library, mojang, now } = setup();
+	const jar = Buffer.from(process.env.LEASE_FIXTURE_JAR ? (await import("node:fs")).readFileSync(process.env.LEASE_FIXTURE_JAR) : Buffer.alloc(1000, 7));
+	await inviteOnly(app, library, jar);
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	const sealed = await sealedOf(app, token);
+	const answer = await leaseOf(app, token);
+	(await import("node:fs")).writeFileSync(process.env.LEASE_FIXTURE!, JSON.stringify({ root: ROOT.publicText, token, now: Math.floor(now() / 1000), jar: jar.toString("base64"), sealed: sealed.toString("base64"), answer }, null, "\t") + "\n");
 });
 
 /** Requests as the front proxy (on our own network) hands them on; tests without it reached the API directly. */

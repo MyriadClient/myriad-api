@@ -8,8 +8,11 @@ import type { LibraryConfig } from "./config.ts";
 import { type CheckRun, checkBody, type GitHub, webhookSignatureValid } from "./github.ts";
 import {
 	acceptCert, acceptListing, acceptRevocations, acceptVersion, acceptYank, buildSnapshot, checkId, detailsText, downloadable, listingLive, Refused, shown, showsAll, versionInfo,
+	revokedKeys,
 } from "./rules.ts";
 import { accountRoutes, type Mojang, realMojang } from "./accounts.ts";
+import { leaseSigner } from "./delivery.ts";
+import { contentKeyAad, isStored, jarAad, type Vault, vaultFrom } from "./vault.ts";
 import { approvedCheck, buildingCheck, listedCheck, queuedCheck, refusedCheck, reviewCheck } from "./checks.ts";
 import { InvalidStatement, MAX_JAR, privateKey, sha256Hex } from "./statements.ts";
 import { type Builder, LibraryStore, type ListingRow, type SubmissionRow } from "./store.ts";
@@ -50,10 +53,15 @@ export interface Library {
  * Maintainer (admin token): `GET /v1/library/pending`, `POST /v1/library/submissions/:id/accept|reject`,
  * `POST /v1/library/approvals` (signed listings, versions, yanks, certificates), `POST /v1/library/listings/:id/pause`,
  * `PUT /v1/library/jars/:id/:version` (an invite-only release's jar, kept only if a signed version names it).
+ * Players (accounts.ts): sign-in, redeeming codes, and invite-only releases sealed per player with a lease.
  */
 export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: GitHub | undefined, trustedProxies: number, now: () => number = Date.now,
 	mojang: Mojang = realMojang): Library {
 	const lib = new LibraryStore(db);
+	const vault = vaultFrom(config.storageKey, config.storageKeyOld);
+	if (config.storageKey && !vault) console.error("library: LIBRARY_STORAGE_KEY isn't 64 hex digits; invite-only jars won't be kept or handed out");
+	if (vault?.oldMalformed) console.error("library: LIBRARY_STORAGE_KEY_OLD isn't 64 hex digits; values under the old key won't open (keep it until this is fixed)");
+	if (vault) reseal(lib, vault, now());
 	const indexKey = config.indexKey ? privateKey(config.indexKey) : undefined;
 	const app = new Hono();
 	const reads = new RateLimit(120, MINUTE);
@@ -409,7 +417,8 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		if (!l || l.access !== "invite" || !v) return c.json({ error: "No signed invite-only version with that id" }, 404);
 		const jar = Buffer.from(await c.req.arrayBuffer());
 		if (jar.length !== v.size || sha256Hex(jar) !== v.sha256) return c.json({ error: "That isn't the jar the signed version names" }, 422);
-		lib.putJar(l.id, v.version, v.sha256, jar, now());
+		if (!vault) return c.json({ error: "This API has no storage key, so it keeps no invite-only jars" }, 503);
+		lib.putJar(l.id, v.version, v.sha256, vault.seal(jar, jarAad(l.id, v.version, v.sha256)), now());
 		return c.json({ ok: true });
 	});
 
@@ -558,7 +567,10 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 	}
 
 	// Players' accounts and invite-only addons (accounts.ts).
-	const accounts = accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrigin: config.apiOrigin ?? "https://api.myriadclient.dev" });
+	const lease = leaseSigner(config.leaseKey, config.leaseCert, config.rootKeys);
+	if ((config.leaseKey || config.leaseCert) && !lease) console.error("library: the lease key or its certificate isn't usable; invite-only addons won't be handed out");
+	const accounts = accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrigin: config.apiOrigin ?? "https://api.myriadclient.dev", lease, vault,
+		revoked: key => revokedKeys(lib, config.rootKeys).has(key) });
 
 	function start(): void {
 		setInterval(() => void tick(), 30_000).unref();
@@ -576,6 +588,45 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 	}
 
 	return { app, tick, start, store: lib };
+}
+
+/**
+ * Seals every stored jar and content key under the current storage key: plain jars from before the storage key, and
+ * values under the old key while it changes. A value that doesn't open is left as it is (and isn't handed out).
+ */
+function reseal(lib: LibraryStore, vault: Vault, t: number): void {
+	let jars = 0, keys = 0, bad = 0;
+	// One jar in memory at a time: only the first bytes of each are read to find those not under the current key.
+	for (const h of lib.storedJarHeads()) {
+		if (vault.current(h.head)) continue;
+		const j = lib.jar(h.listingId, h.version);
+		if (!j) continue;
+		const aad = jarAad(h.listingId, h.version, h.sha256);
+		try {
+			const plain = isStored(j.data) ? vault.open(j.data, aad) : j.data;
+			if (sha256Hex(plain) !== h.sha256) throw new Error("not the jar its row names");
+			lib.putJar(h.listingId, h.version, h.sha256, vault.seal(plain, aad), t);
+			jars++;
+		} catch {
+			bad++;
+		}
+	}
+	for (const k of lib.storedContentKeys()) {
+		if (vault.current(k.key)) continue;
+		const aad = contentKeyAad(k.listingId, k.version, k.uuid);
+		try {
+			// Content keys were never stored plain: only an old key's are sealed again.
+			const plain = vault.open(k.key, aad);
+			if (plain.length !== 32) throw new Error("not a content key");
+			lib.restoreContentKey(k.listingId, k.version, k.uuid, vault.seal(plain, aad));
+			keys++;
+		} catch {
+			bad++;
+		}
+	}
+	if (jars || keys || bad) console.log(`library: storage key: sealed ${jars} jars and ${keys} content keys again, ${bad} unreadable`);
+	// The old (plain, or old key's) bytes would otherwise linger in the database file's free pages.
+	if (jars || keys) lib.db.exec("VACUUM");
 }
 
 function summary(lib: LibraryStore, l: ListingRow) {

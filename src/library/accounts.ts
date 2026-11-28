@@ -8,16 +8,19 @@
  *
  * Invites: the developer's tool makes each code, signs a request with a developer key the listing names, and sends only
  * the code's hash. A player with a session redeems the code for a grant on that listing. Only an account with a grant
- * can fetch an invite-only listing's jars, which this API takes from the developer's private releases repository.
+ * can fetch an invite-only listing's jars (uploaded by the maintainer with each signed version), and only sealed for
+ * that player, with a lease that opens them for a week at a time (delivery.ts).
  */
 import { createHash, randomBytes } from "node:crypto";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { DatabaseSync } from "node:sqlite";
 import { RateLimit } from "../rateLimit.ts";
+import { issueLease, type LeaseSigner, newContentKey, sealJar } from "./delivery.ts";
 import { detailsText, listingLive, shown, sigs } from "./rules.ts";
 import { inviteBytes, InvalidStatement, type InviteAction, type InviteRequest, NONCE, type Showable, signer, UUID } from "./statements.ts";
 import type { LibraryStore } from "./store.ts";
+import { contentKeyAad, jarAad, type Vault } from "./vault.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -136,6 +139,18 @@ export class AccountStore {
 				created: Number(r.created), revoked: Number(r.revoked) === 1 }));
 	}
 
+	/** The content key of a player's sealed copy of a release (as stored: under the storage key), made the first time it's asked for. */
+	deliveryKey(listingId: string, version: string, uuid: string, fresh: () => Buffer, now: number): Buffer {
+		this.db.prepare("INSERT OR IGNORE INTO library_delivery_keys (listing_id, version, uuid, key, created) VALUES (?, ?, ?, ?, ?)").run(listingId, version, uuid, fresh(), now);
+		return this.heldDeliveryKey(listingId, version, uuid)!;
+	}
+
+	/** The same, only if the player has downloaded that release. */
+	heldDeliveryKey(listingId: string, version: string, uuid: string): Buffer | undefined {
+		const r = this.db.prepare("SELECT key FROM library_delivery_keys WHERE listing_id = ? AND version = ? AND uuid = ?").get(listingId, version, uuid) as Row | undefined;
+		return r ? Buffer.from(r.key as Uint8Array) : undefined;
+	}
+
 	revokeInvite(listingId: string, id: number): boolean {
 		return Number(this.db.prepare("UPDATE library_invites SET revoked = 1 WHERE id = ? AND listing_id = ?").run(id, listingId).changes) === 1;
 	}
@@ -148,6 +163,7 @@ export class AccountStore {
 				this.db.exec("ROLLBACK");
 				return undefined;
 			}
+			this.db.prepare("DELETE FROM library_delivery_keys WHERE listing_id = ? AND uuid IN (SELECT uuid FROM library_grants WHERE listing_id = ? AND invite_id = ?)").run(listingId, listingId, id);
 			const n = Number(this.db.prepare("UPDATE library_grants SET revoked = 1 WHERE listing_id = ? AND invite_id = ? AND revoked = 0").run(listingId, id).changes);
 			this.db.exec("COMMIT");
 			return n;
@@ -202,7 +218,9 @@ export class AccountStore {
 			.map(r => ({ uuid: String(r.uuid), name: String(r.name), invite: r.invite_id === null ? null : Number(r.invite_id), created: Number(r.created), revoked: Number(r.revoked) === 1 }));
 	}
 
+	/** Ends a grant, and forgets the content keys of that player's copies: a restored grant downloads afresh. */
 	revokeGrant(listingId: string, uuid: string): boolean {
+		this.db.prepare("DELETE FROM library_delivery_keys WHERE listing_id = ? AND uuid = ?").run(listingId, uuid);
 		return Number(this.db.prepare("UPDATE library_grants SET revoked = 1 WHERE listing_id = ? AND uuid = ?").run(listingId, uuid).changes) === 1;
 	}
 
@@ -215,14 +233,9 @@ export class AccountStore {
 			.get(listingId, uuid, version, since) as Row).n);
 	}
 
-	/** Counts a download (before it's fetched, so requests in flight count too); answers its row, to take back if it fails. */
-	noteDownload(listingId: string, uuid: string, version: string, now: number): number {
-		return Number(this.db.prepare("INSERT INTO library_downloads (listing_id, uuid, version, at) VALUES (?, ?, ?, ?)").run(listingId, uuid, version, now).lastInsertRowid);
-	}
-
-	/** Takes back a counted download that never reached the player. */
-	unnoteDownload(row: number): void {
-		this.db.prepare("DELETE FROM library_downloads WHERE rowid = ?").run(row);
+	/** Counts a download, in the same breath as the cap is checked (nothing awaits between), so a burst can't slip past it. */
+	noteDownload(listingId: string, uuid: string, version: string, now: number): void {
+		this.db.prepare("INSERT INTO library_downloads (listing_id, uuid, version, at) VALUES (?, ?, ?, ?)").run(listingId, uuid, version, now);
 	}
 
 	forgetOld(now: number): void {
@@ -230,6 +243,7 @@ export class AccountStore {
 		this.db.prepare("DELETE FROM auth_sessions WHERE expires <= ?").run(now);
 		this.db.prepare("DELETE FROM library_requests WHERE seen < ?").run(now - 2 * REQUEST_WINDOW);
 		this.db.prepare("DELETE FROM library_downloads WHERE at < ?").run(now - 30 * DAY);
+		this.db.prepare("DELETE FROM library_delivery_keys WHERE NOT EXISTS (SELECT 1 FROM library_versions v WHERE v.listing_id = library_delivery_keys.listing_id AND v.version = library_delivery_keys.version)").run();
 	}
 }
 
@@ -244,10 +258,16 @@ export interface AccountDeps {
 	changed: () => void;
 	/** This API's own origin: developer requests signed for any other are refused. */
 	apiOrigin: string;
+	/** The lease key and its certificate; without them no invite-only jar is handed out. */
+	lease?: LeaseSigner;
+	/** The storage key that invite-only jars and content keys are kept under; without it nothing is handed out. */
+	vault?: Vault;
+	/** Whether a root key has revoked `key` (the lease key, once revoked, signs no more leases). */
+	revoked?: (key: string) => boolean;
 }
 
 /** The accounts' routes, on the Library's app; returns the hourly housekeeping. */
-export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrigin }: AccountDeps): { sweep: () => void } {
+export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrigin, lease, vault, revoked = () => false }: AccountDeps): { sweep: () => void } {
 	const store = new AccountStore(db);
 	const linking = new RateLimit(10, MINUTE);
 	const reads = new RateLimit(120, MINUTE);
@@ -255,6 +275,7 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 	const redeemsBySession = new RateLimit(10, HOUR);
 	const redeemsByAddress = new RateLimit(30, HOUR);
 	const downloads = new RateLimit(30, HOUR);
+	const leases = new RateLimit(60, HOUR);
 	/** Every request with a session, per address, before the session is even looked up: a flood of made-up tokens stops here. */
 	const sessionTries = new RateLimit(120, MINUTE);
 	const small = bodyLimit({ maxSize: 16 * 1024, onError: c => c.json({ error: "Too big" }, 413) });
@@ -273,8 +294,9 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 		}
 	};
 	/** The session the request's bearer token is, or undefined. */
+	const tokenOf = (c: Context): string | undefined => SESSION.exec(c.req.header("authorization") ?? "")?.[1];
 	const sessionOf = (c: Context): Session | undefined => {
-		const token = SESSION.exec(c.req.header("authorization") ?? "")?.[1];
+		const token = tokenOf(c);
 		return token ? store.session(sha256(token), now()) : undefined;
 	};
 	const inviteListing = (id: string) => {
@@ -447,30 +469,104 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 		return c.body(text, 200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, no-store" });
 	});
 
-	app.get("/v1/library/private/:id/:version", async c => {
+	/** The lease key, while its certificate has at least an hour left; otherwise nothing is handed out. */
+	const leaseKey = (): LeaseSigner | undefined => (lease && lease.cert.notAfter - now() / 1000 > 3600 && !revoked(lease.cert.key) ? lease : undefined);
+	const noDelivery = (c: Context) => c.json({ error: "Invite-only addons can't be handed out right now; try again later" }, 503);
+	/** A stored value opened with the storage key, or undefined when it doesn't open (moved, damaged, another key). */
+	const unstore = (sealed: Buffer, aad: string): Buffer | undefined => {
+		try {
+			return vault!.open(sealed, aad);
+		} catch {
+			return undefined;
+		}
+	};
+	/** The release a request's path names, if this player may have it: the listing live, a grant held, the version current. */
+	const releaseFor = (c: Context, s: Session) => {
+		const listing = inviteListing(c.req.param("id") ?? "");
+		if (!listing) {
+			// Paused (an App removed, a repository moved): not a revoke, so a player with a grant is told to wait, and
+			// their game keeps its lease in date meanwhile rather than dropping it.
+			const paused = managedListing(c.req.param("id") ?? "");
+			if (paused && store.hasGrant(paused.id, s.uuid)) return c.json({ error: "That addon isn't available right now; try again later" }, 503);
+			return c.json({ error: "No access to that addon" }, 403);
+		}
+		if (!store.hasGrant(listing.id, s.uuid)) return c.json({ error: "No access to that addon" }, 403);
+		const v = lib.version(listing.id, c.req.param("version") ?? "");
+		const yanked = v && lib.yanks(listing.id).some(y => y.version === v.version && y.sha256 === v.sha256);
+		if (!v || yanked) return c.json({ error: "No such release" }, 404);
+		return { listing, v, delivery: { id: listing.id, version: v.version, sha256: v.sha256, uuid: s.uuid } };
+	};
+
+	/** The plain jar was served here until leases; nothing is now, so a jar is never one request away. */
+	app.get("/v1/library/private/:id/:version", c => {
+		if (!sessionTries.tryHit(who(c), now())) return tooMany(c);
+		return c.json({ error: "Update Myriad to install this addon" }, 410);
+	});
+
+	/** A release's jar, sealed for the player asking. It opens only with a lease (below). */
+	app.get("/v1/library/private/:id/:version/sealed", c => {
+		// Hono answers HEAD with the GET route: that would count a download and seal the jar for nothing.
+		if (c.req.method !== "GET") return c.json({ error: "Not found" }, 404);
 		if (!sessionTries.tryHit(who(c), now())) return tooMany(c);
 		const s = sessionOf(c);
 		if (!s) return c.json({ error: "Not signed in" }, 401);
 		// Per player, not per session: signing in again doesn't buy more.
 		if (!downloads.tryHit(s.uuid, now())) return tooMany(c);
-		const listing = inviteListing(c.req.param("id"));
-		if (!listing || !store.hasGrant(listing.id, s.uuid)) return c.json({ error: "No access to that addon" }, 403);
-		const v = lib.version(listing.id, c.req.param("version"));
-		const yanked = v && lib.yanks(listing.id).some(y => y.version === v.version && y.sha256 === v.sha256);
-		if (!v || yanked) return c.json({ error: "No such release" }, 404);
+		if (!leaseKey() || !vault) return noDelivery(c);
+		const r = releaseFor(c, s);
+		if (r instanceof Response) return r;
+		const { listing, v } = r;
 		if (store.downloadsSince(listing.id, s.uuid, v.version, now() - DAY) >= 10) return tooMany(c);
 		// The maintainer uploads it with the signed version; until then there's nothing to hand out.
-		const jar = lib.jar(listing.id, v.version);
-		if (!jar) return c.json({ error: "That release isn't ready yet; try again later" }, 503);
-		// Exactly the jar the listing key signed, or nothing (the game checks it again).
-		if (jar.data.length !== v.size || jar.sha256 !== v.sha256 || sha256(jar.data) !== v.sha256) return c.json({ error: "Its release isn't the jar the Library lists" }, 502);
+		const stored = lib.jar(listing.id, v.version);
+		if (!stored) return c.json({ error: "That release isn't ready yet; try again later" }, 503);
+		const jar = unstore(stored.data, jarAad(listing.id, v.version, v.sha256));
+		if (!jar) return noDelivery(c);
+		// Exactly the jar the listing key signed, or nothing (the game checks it again once it's open).
+		if (jar.length !== v.size || stored.sha256 !== v.sha256 || sha256(jar) !== v.sha256) return c.json({ error: "Its release isn't the jar the Library lists" }, 502);
+		const aad = contentKeyAad(listing.id, v.version, s.uuid);
+		const fresh = () => vault.seal(newContentKey(), aad);
+		let contentKey = unstore(store.deliveryKey(listing.id, v.version, s.uuid, fresh, now()), aad);
+		if (!contentKey) {
+			// A key that no longer opens (lost with an old storage key): the player has access, so they get a new one.
+			lib.dropContentKey(listing.id, v.version, s.uuid);
+			contentKey = unstore(store.deliveryKey(listing.id, v.version, s.uuid, fresh, now()), aad);
+			if (!contentKey) return noDelivery(c);
+		}
+		const sealed = sealJar(jar, contentKey, r.delivery);
 		store.noteDownload(listing.id, s.uuid, v.version, now());
-		return c.body(new Uint8Array(jar.data), 200, { "Content-Type": "application/java-archive", "Cache-Control": "no-store", "Content-Length": String(jar.data.length) });
+		return c.body(new Uint8Array(sealed), 200, { "Content-Type": "application/octet-stream", "Cache-Control": "no-store", "Content-Length": String(sealed.length) });
+	});
+
+	/**
+	 * A lease on a release the player has downloaded: a week in which its sealed jar opens, with the session asking.
+	 * Asked for again whenever the game starts; refused from the moment the grant is gone.
+	 */
+	app.post("/v1/library/private/:id/:version/lease", c => {
+		if (!sessionTries.tryHit(who(c), now())) return tooMany(c);
+		const token = tokenOf(c);
+		const s = sessionOf(c);
+		if (!token || !s) return c.json({ error: "Not signed in" }, 401);
+		if (!leases.tryHit(s.uuid, now())) return tooMany(c);
+		const by = leaseKey();
+		if (!by || !vault) return noDelivery(c);
+		const r = releaseFor(c, s);
+		if (r instanceof Response) return r;
+		const held = store.heldDeliveryKey(r.listing.id, r.v.version, s.uuid);
+		if (!held) return c.json({ error: "Download that release first" }, 409);
+		const contentKey = unstore(held, contentKeyAad(r.listing.id, r.v.version, s.uuid));
+		if (!contentKey) {
+			// Lost with an old storage key: the copy the player holds can't be opened again, so they download afresh.
+			lib.dropContentKey(r.listing.id, r.v.version, s.uuid);
+			return c.json({ error: "Download that release first" }, 409);
+		}
+		c.header("Cache-Control", "no-store");
+		return c.json(issueLease(by, r.delivery, r.v.size, contentKey, token, Math.floor(now() / 1000)));
 	});
 
 	return {
 		sweep: () => {
-			for (const r of [linking, reads, writes, redeemsBySession, redeemsByAddress, downloads, sessionTries]) r.sweep(now());
+			for (const r of [linking, reads, writes, redeemsBySession, redeemsByAddress, downloads, leases, sessionTries]) r.sweep(now());
 			store.forgetOld(now());
 		},
 	};

@@ -20,6 +20,27 @@ test("statements are spelled as core spells them", () => {
 	assert.equal(revocationsBytes({ seq: 3, keys: [K] }).toString(), `myriad-library-revocations:1\nseq=3\nkey=${K}\n`);
 });
 
+test("leases and the lease key's certificate are spelled as core reads them", async () => {
+	const { leaseBytes, leaseCertBytes, leaseKeyAad, sealedAad } = await import("../src/library/statements.ts");
+	const bad = (f: () => unknown) => assert.throws(f, InvalidStatement);
+	const U = "0123456789abcdef0123456789abcdef", d = { id: "my-addon", version: "1.2.0", sha256: A, uuid: U };
+	const lease = { ...d, size: 5, issued: 1800000000, expires: 1800604800, salt: "s".repeat(22), key: "k".repeat(80) };
+	assert.equal(leaseBytes(lease).toString(),
+		`myriad-library-lease:1\nid=my-addon\nversion=1.2.0\nsize=5\nsha256=${A}\nuuid=${U}\nissued=1800000000\nexpires=1800604800\nsalt=${"s".repeat(22)}\nkey=${"k".repeat(80)}\n`);
+	assert.equal(leaseCertBytes(K, 1900000000).toString(), `myriad-library-key:1\nkey=${K}\nrole=lease\nnot-after=1900000000\n`);
+	assert.equal(sealedAad(d).toString(), `myriad-library-sealed:1\nmy-addon\n1.2.0\n${A}\n${U}\n`);
+	assert.equal(leaseKeyAad(d).toString(), `myriad-library-lease-key:1\nmy-addon\n1.2.0\n${A}\n${U}\n`);
+	// A lease key's certificate is never an index, listing or version key's, and the other way round.
+	bad(() => keyCertBytes({ key: K, role: "lease" as never, notAfter: 1900000000 }));
+	bad(() => leaseCertBytes(K, 0));
+	bad(() => leaseBytes({ ...lease, expires: lease.issued }));
+	bad(() => leaseBytes({ ...lease, uuid: "0123" }));
+	bad(() => leaseBytes({ ...lease, key: "k".repeat(79) }));
+	bad(() => leaseBytes({ ...lease, salt: "s=".repeat(11) }));
+	bad(() => leaseBytes({ ...lease, id: "my-addon\nexpires=9" }));
+	bad(() => sealedAad({ ...d, version: "1.2.0\n1.3.0" }));
+});
+
 test("the plugin's signatures verify here", () => {
 	assert.equal(keyId(K), "dbc298251c51321b");
 	const listing = listingBytes({ id: "my-addon", revision: 2, repoId: 10, ownerId: 20, source: "closed", downloadRepoId: 30, build: B, provides: ["b-lib", "a-lib"], keys: [K] });

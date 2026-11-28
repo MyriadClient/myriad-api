@@ -229,6 +229,72 @@ export function inviteBytes(r: InviteRequest): Buffer {
 	return ascii(out);
 }
 
+// ---- invite-only delivery: sealed jars and leases ------------------------------------------------------------------
+
+/**
+ * The lease key's certificate: a Library key certificate with role `lease`, signed by a root key, that always expires.
+ * It is never part of the index (it travels with each lease), so it has its own builder rather than a `Role`.
+ */
+export function leaseCertBytes(key: string, notAfter: number): Buffer {
+	check(isKey(key), "not an Ed25519 key");
+	positive(notAfter, "not-after");
+	return ascii(`myriad-library-key:1\nkey=${key}\nrole=lease\nnot-after=${notAfter}\n`);
+}
+
+/** What a sealed jar and its wrapped key are bound to: one release, for one player. */
+export interface Delivery {
+	id: string;
+	version: string;
+	sha256: string;
+	uuid: string;
+}
+
+function delivery(kind: string, d: Delivery): Buffer {
+	check(ID.test(d.id), "not a mod id");
+	check(VERSION.test(d.version), "not a version");
+	check(SHA256.test(d.sha256), "not a SHA-256");
+	check(UUID.test(d.uuid), "not a player's UUID");
+	return ascii(`${kind}\n${d.id}\n${d.version}\n${d.sha256}\n${d.uuid}\n`);
+}
+
+/** The data a sealed jar is authenticated with (AES-GCM's AAD): moved to another release or player, it won't open. */
+export function sealedAad(d: Delivery): Buffer {
+	return delivery("myriad-library-sealed:1", d);
+}
+
+/** The same for the content key wrapped inside a lease. */
+export function leaseKeyAad(d: Delivery): Buffer {
+	return delivery("myriad-library-lease-key:1", d);
+}
+
+/**
+ * A lease (`myriad-library-lease:1`): for a while (`issued` to `expires`, unix seconds) player `uuid` may open the
+ * sealed jar of one release. `key` is that jar's content key, wrapped with a key derived from the player's session
+ * token and `salt`, so the lease opens only beside the session it was issued to. Signed by the lease key.
+ */
+export interface Lease extends Delivery {
+	size: number;
+	issued: number;
+	expires: number;
+	/** 16 random bytes, base64url. */
+	salt: string;
+	/** nonce (12) + wrapped content key (32) + tag (16), base64url. */
+	key: string;
+}
+
+export function leaseBytes(l: Lease): Buffer {
+	check(ID.test(l.id), "not a mod id");
+	check(VERSION.test(l.version), "not a version");
+	check(positive(l.size, "size") <= MAX_JAR, "too big");
+	check(SHA256.test(l.sha256), "not a SHA-256");
+	check(UUID.test(l.uuid), "not a player's UUID");
+	positive(l.issued, "issued");
+	check(positive(l.expires, "expires") > l.issued, "expires comes after issued");
+	check(/^[A-Za-z0-9_-]{22}$/.test(l.salt), "not a salt");
+	check(/^[A-Za-z0-9_-]{80}$/.test(l.key), "not a wrapped key");
+	return ascii(`myriad-library-lease:1\nid=${l.id}\nversion=${l.version}\nsize=${l.size}\nsha256=${l.sha256}\nuuid=${l.uuid}\nissued=${l.issued}\nexpires=${l.expires}\nsalt=${l.salt}\nkey=${l.key}\n`);
+}
+
 // ---- keys and signatures ----------------------------------------------------------------------------------------
 
 const SPKI = Buffer.from("302a300506032b6570032100", "hex");

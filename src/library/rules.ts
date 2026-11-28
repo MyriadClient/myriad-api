@@ -28,6 +28,12 @@ export function downloadable(url: unknown): url is string {
 	return typeof url === "string" && GITHUB_DOWNLOAD.test(url) && !url.includes("/../") && !/\/\.[^/]*\.jar$/.test(url);
 }
 
+/** The keys a root key has revoked (in the latest revocations a root key signed). */
+export function revokedKeys(store: LibraryStore, roots: string[]): Set<string> {
+	const rev = store.latestRevocations();
+	return new Set(rev && signer(revocationsBytes({ seq: rev.seq, keys: rev.keys }), rev.sigs, roots) ? rev.keys : []);
+}
+
 /** The Library keys in force: certified by a root key, not revoked, and (index keys) not expired. */
 export function keys(store: LibraryStore, roots: string[], nowSeconds: number): Record<Role, string[]> {
 	const revoked = new Set<string>();

@@ -9,6 +9,14 @@ import { ROOT_KEYS } from "./rules.ts";
 export interface LibraryConfig {
 	/** `ed25519-private:...`: signs the index. */
 	indexKey?: string;
+	/** `ed25519-private:...`: signs leases on invite-only addons, and nothing else. No key or certificate, no invite-only delivery. */
+	leaseKey?: string;
+	/** The lease key's certificate from a root key, as JSON: `{"notAfter": <unix seconds>, "signatures": [{"key", "sig"}]}`. */
+	leaseCert?: string;
+	/** 64 hex digits: encrypts invite-only jars and players' content keys where they're stored. No key, no invite-only jars kept or handed out. */
+	storageKey?: string;
+	/** The previous storage key while changing it: its values still open and are sealed again under the new one at start. */
+	storageKeyOld?: string;
 	/** This API's public origin (default https://api.myriadclient.dev): developers' signed requests must name it. */
 	apiOrigin?: string;
 	adminTokenSha256?: string;
@@ -35,6 +43,10 @@ export function libraryConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Libr
 	const dAppId = env.GITHUB_DISPATCH_APP_ID, dKey = pem(env.GITHUB_DISPATCH_PRIVATE_KEY), dInst = Number(env.GITHUB_DISPATCH_INSTALLATION_ID);
 	return {
 		indexKey: env.LIBRARY_INDEX_KEY || undefined,
+		leaseKey: env.LIBRARY_LEASE_KEY || undefined,
+		leaseCert: env.LIBRARY_LEASE_CERT || undefined,
+		storageKey: env.LIBRARY_STORAGE_KEY || undefined,
+		storageKeyOld: env.LIBRARY_STORAGE_KEY_OLD || undefined,
 		adminTokenSha256: hash(env.LIBRARY_ADMIN_TOKEN_SHA256),
 		builderOpenTokenSha256: hash(env.LIBRARY_BUILDER_OPEN_TOKEN_SHA256),
 		builderClosedTokenSha256: hash(env.LIBRARY_BUILDER_CLOSED_TOKEN_SHA256),

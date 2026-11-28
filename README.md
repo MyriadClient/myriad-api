@@ -63,14 +63,27 @@ listings and versions are current) with the index key, every hour and on each ch
 | `GET /v1/index.json` | the signed index (ETag, `max-age=300`) |
 | `GET /v1/library/addons[/:id[/icon.png]]` | listings for the website |
 | `POST /v1/github/webhook` | the Myriad Library GitHub App's events (HMAC checked, each delivery once) |
-| `/v1/library/builds/:id[/started\|/result\|/source-token]` | the builders, each with its own token |
-| `/v1/library/pending`, `/submissions/:id/accept\|reject`, `/approvals`, `/listings/:id/pause` | the maintainer (admin token; approvals carry their own signatures) |
+| `/v1/library/builds/:id[/started\|/result]`, `/v1/library/checks[/:id]` | the builders, each with its own token |
+| `/v1/library/pending`, `/submissions/:id/accept\|reject`, `/approvals`, `/listings/:id/pause`, `PUT /v1/library/jars/:id/:version` | the maintainer (admin token; approvals carry their own signatures) |
+| `POST /v1/auth/minecraft/start\|finish`, `/v1/auth/session[s]` | signing in from the game with a Minecraft account |
+| `POST /v1/library/invites` | a developer's invites and grants (each request signed with a key the listing names) |
+| `POST /v1/library/redeem`, `GET /v1/library/grants`, `GET /v1/library/private/:id/details.json` | a signed-in player's codes and invite-only addons |
+| `GET /v1/library/private/:id/:version/sealed` | an invite-only release, encrypted for the player asking |
+| `POST /v1/library/private/:id/:version/lease` | a week's lease that opens it, signed with the lease key; refused once the grant is gone |
+
+Invite-only jars are never served plain. A player's copy is sealed with a key of its own, and the lease that opens it
+is tied to their session and expires; the game asks for one at every online start, so a revoked grant stops the addon
+loading at the next online start, and within a week offline. Stored jars and copies' keys are encrypted with the
+storage key. That is a licensing
+measure, not copy protection: the game has to open the jar to run it, so a determined player can still copy it.
 
 Each part is off until its settings are set (tokens are given as SHA-256 hex hashes, so the server never holds them):
 
 | | |
 |---|---|
 | `LIBRARY_INDEX_KEY` | `ed25519-private:...`, the index key (its certificate is posted to `/approvals`) |
+| `LIBRARY_LEASE_KEY`, `LIBRARY_LEASE_CERT` | `ed25519-private:...`, the key that signs leases and nothing else, and its certificate from a root key as JSON (`{"notAfter": <unix seconds>, "signatures": [...]}`, over `myriad-library-key:1` with `role=lease`). Without both, invite-only addons aren't handed out. Renew the certificate before it lapses: the API stops issuing leases an hour before, and every invite-only addon stops loading within a week of that |
+| `LIBRARY_STORAGE_KEY`, `LIBRARY_STORAGE_KEY_OLD` | 64 hex digits (`openssl rand -hex 32`): encrypts stored invite-only jars and players' copy keys. Without it, invite-only jars aren't kept or handed out. While changing it, give the previous one as `_OLD`: everything is sealed again under the new key at start, then `_OLD` can go |
 | `LIBRARY_ADMIN_TOKEN_SHA256` | the maintainer's token, hashed |
 | `LIBRARY_BUILDER_OPEN_TOKEN_SHA256`, `LIBRARY_BUILDER_CLOSED_TOKEN_SHA256` | the two builders' tokens, hashed |
 | `GITHUB_WEBHOOK_SECRET` | the Library App's webhook secret |
