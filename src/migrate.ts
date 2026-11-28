@@ -193,7 +193,7 @@ const STEPS: string[] = [
 		PRIMARY KEY (listing_id, version)
 	)`,
 	// 8: invite-only jars are handed out sealed for one player. The content key of each player's copy of a release,
-	// kept so a lease can be renewed without another download; gone with the grant.
+	// kept so a lease can be renewed without another download; gone with the release.
 	`CREATE TABLE library_delivery_keys (
 		listing_id TEXT NOT NULL,
 		version    TEXT NOT NULL,

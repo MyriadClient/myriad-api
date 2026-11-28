@@ -163,7 +163,6 @@ export class AccountStore {
 				this.db.exec("ROLLBACK");
 				return undefined;
 			}
-			this.db.prepare("DELETE FROM library_delivery_keys WHERE listing_id = ? AND uuid IN (SELECT uuid FROM library_grants WHERE listing_id = ? AND invite_id = ?)").run(listingId, listingId, id);
 			const n = Number(this.db.prepare("UPDATE library_grants SET revoked = 1 WHERE listing_id = ? AND invite_id = ? AND revoked = 0").run(listingId, id).changes);
 			this.db.exec("COMMIT");
 			return n;
@@ -218,9 +217,11 @@ export class AccountStore {
 			.map(r => ({ uuid: String(r.uuid), name: String(r.name), invite: r.invite_id === null ? null : Number(r.invite_id), created: Number(r.created), revoked: Number(r.revoked) === 1 }));
 	}
 
-	/** Ends a grant, and forgets the content keys of that player's copies: a restored grant downloads afresh. */
+	/**
+	 * Ends a grant. The content keys of the player's copies stay (encrypted, and only ever handed out inside a lease,
+	 * which a revoked player never gets), so a restored grant opens the copy they already have at their next start.
+	 */
 	revokeGrant(listingId: string, uuid: string): boolean {
-		this.db.prepare("DELETE FROM library_delivery_keys WHERE listing_id = ? AND uuid = ?").run(listingId, uuid);
 		return Number(this.db.prepare("UPDATE library_grants SET revoked = 1 WHERE listing_id = ? AND uuid = ?").run(listingId, uuid).changes) === 1;
 	}
 

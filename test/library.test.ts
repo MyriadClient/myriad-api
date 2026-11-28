@@ -964,7 +964,7 @@ test("a lease needs a session, a grant and a download, and a renewal is a new we
 	assert.equal(await leaseStatus(app, token), 401, "signed out");
 });
 
-test("a revoked grant gets no lease and no jar, and a restored one starts over with a new key", async () => {
+test("a revoked grant gets no lease and no jar, and a restored one opens the copy already held", async () => {
 	const { app, library, mojang, now } = setup();
 	const jar = Buffer.alloc(1000, 7);
 	await inviteOnly(app, library, jar);
@@ -976,15 +976,11 @@ test("a revoked grant gets no lease and no jar, and a restored one starts over w
 	assert.equal(await leaseStatus(app, token), 403, "no renewal once revoked");
 	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 403);
 	assert.equal(await leaseStatus(app, await signIn(app, mojang)), 403, "signing in again doesn't help");
-	assert.equal((library.store.db.prepare("SELECT COUNT(*) AS n FROM library_delivery_keys").get() as { n: number }).n, 0, "the content key is forgotten");
 
 	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "restore-grant", uuid: PLAYER.id }, now()))).status, 200);
-	assert.equal(await leaseStatus(app, token), 409, "restored: download again first");
-	const fresh = await sealedOf(app, token);
 	const { lease } = await leaseOf(app, token);
-	assert.deepEqual(openSealed(fresh, unwrapLease(lease, token), lease), jar);
-	assert.throws(() => openSealed(fresh, oldKey, lease), "the old key opens nothing new");
-	assert.throws(() => openSealed(old, unwrapLease(lease, token), lease), "and the new lease doesn't open the old copy");
+	assert.deepEqual(unwrapLease(lease, token), oldKey, "restored: a lease on the same key, so no download is needed");
+	assert.deepEqual(openSealed(old, oldKey, lease), jar, "the copy the player already holds opens again");
 });
 
 test("revoking a leaked code ends the leases of exactly the players it let in", async () => {
@@ -1001,7 +997,7 @@ test("revoking a leaked code ends the leases of exactly the players it let in", 
 	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "revoke-all", invite: list[0]!.id }, now()))).status, 200);
 	assert.equal(await leaseStatus(app, steve), 403);
 	assert.equal(await leaseStatus(app, alex), 200, "another code's player keeps theirs");
-	assert.deepEqual(library.store.db.prepare("SELECT uuid FROM library_delivery_keys").all().map(r => r.uuid), [ALEX.id]);
+	assert.equal(await leaseStatus(app, await signIn(app, mojang)), 403, "nor after signing in again");
 });
 
 test("a paused listing, public releases or a yanked version get no lease, whatever the player holds", async () => {

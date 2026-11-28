@@ -22,8 +22,8 @@ answer within a few days and credit you in the fix unless you'd rather we didn't
   of its own, bound to the release and the player. It opens only with a lease: a statement signed with a lease key
   that a root key certified, good for a week, carrying the copy's key wrapped for the session that asked. A lease is
   issued only while the player holds a grant, and the game asks for one at every start it can reach the API, so a
-  revoke takes effect at the player's next online start and within a week offline; a revoke also deletes the copy's
-  key. The lease key signs nothing else, and no other key signs leases.
+  revoke takes effect at the player's next online start and within a week offline. The copy's key is kept (only a
+  lease ever carries it), so a restored grant works again at the player's next start. The lease key signs nothing else, and no other key signs leases.
 - **Stored jars and copies' keys are encrypted at rest** (AES-256-GCM) with a storage key that lives only in the
   API's environment (`LIBRARY_STORAGE_KEY`), each bound to what it is, so the database or a backup on its own holds
   nothing usable and a value moved to another row doesn't open. Whoever controls the running API can still read
