@@ -248,6 +248,26 @@ export class LibraryStore {
 		this.db.prepare("UPDATE library_listings SET shows = ? WHERE id = ?").run(json(shows), listingId);
 	}
 
+	/**
+	 * Removes a listing and everything kept for it: its versions, withdrawals, icon, invite-only jars and players' keys,
+	 * codes, players, downloads and activity. One transaction: all of it or none.
+	 */
+	deleteListing(listingId: string): boolean {
+		this.db.exec("BEGIN IMMEDIATE");
+		try {
+			for (const table of ["library_versions", "library_yanks", "library_icons", "library_jars", "library_delivery_keys", "library_invites", "library_grants",
+				"library_downloads", "library_actions"]) {
+				this.db.prepare(`DELETE FROM ${table} WHERE listing_id = ?`).run(listingId);
+			}
+			const gone = Number(this.db.prepare("DELETE FROM library_listings WHERE id = ?").run(listingId).changes) === 1;
+			this.db.exec("COMMIT");
+			return gone;
+		} catch (e) {
+			this.db.exec("ROLLBACK");
+			throw e;
+		}
+	}
+
 	/** Lists an invite-only listing in the Library, or keeps it unlisted (its developer's signed choice). */
 	setListed(listingId: string, listed: boolean): void {
 		this.db.prepare("UPDATE library_listings SET listed = ? WHERE id = ?").run(listed ? 1 : 0, listingId);

@@ -1515,6 +1515,26 @@ test("signing out of the dashboard ends the session, and needs the CSRF token", 
 	assert.equal((await dashGet(t, "/v1/dev/session", cookie)).status, 401);
 });
 
+test("deleting a listing removes everything kept for it, and only a paused one", async () => {
+	const { app, library, mojang, now, store } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	const token = await signIn(app, mojang);
+	await grant(app, now, token);
+	await sealedOf(app, token);
+	await leaseOf(app, token);
+	const del = (token_ = ADMIN) => app.request("/v1/library/listings/closed-addon", { method: "DELETE", headers: { authorization: `Bearer ${token_}`, "x-forwarded-for": "10.9.0.2" } });
+	assert.equal((await del(CLOSED)).status, 403, "the maintainer only");
+	assert.equal((await del()).status, 409, "not while it's live");
+	assert.equal((await req(app, "POST", "/v1/library/listings/closed-addon/pause", undefined, ADMIN)).status, 200);
+	assert.equal((await del()).status, 200);
+	assert.equal(library.store.listing("closed-addon"), undefined);
+	for (const table of ["library_versions", "library_jars", "library_delivery_keys", "library_invites", "library_grants", "library_downloads", "library_actions"]) {
+		assert.equal((store.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE listing_id = 'closed-addon'`).get() as { n: number }).n, 0, table);
+	}
+	assert.equal((await del()).status, 404, "gone");
+	assert.equal(await leaseStatus(app, token), 403, "and nothing is handed out for it");
+});
+
 /**
  * Writes what a player's game receives (a sealed jar, its lease, the session it was issued to) for core's tests, which
  * must read exactly what this API makes: `LEASE_FIXTURE=<file> npm test`.

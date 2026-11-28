@@ -504,6 +504,21 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		return c.json({ ok: true });
 	});
 
+	/**
+	 * Deletes a listing and everything kept for it (a takedown, or a rehearsal finished with). Only a paused listing: pause
+	 * first, so a live one can't vanish by a slip.
+	 */
+	app.delete("/v1/library/listings/:id", c => {
+		const no = adminOnly(c);
+		if (no) return no;
+		const l = lib.listing(c.req.param("id"));
+		if (!l) return c.json({ error: "No such listing" }, 404);
+		if (!l.paused) return c.json({ error: "Pause it first" }, 409);
+		lib.deleteListing(l.id);
+		changed();
+		return c.json({ ok: true });
+	});
+
 	app.post("/v1/library/listings/:id/pause", c => {
 		const no = adminOnly(c);
 		if (no) return no;
