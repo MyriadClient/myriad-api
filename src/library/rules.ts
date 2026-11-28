@@ -1,6 +1,6 @@
 import type { LibraryStore, ListingRow, ModuleInfo } from "./store.ts";
 import {
-	acceptedBytes, ID, InvalidStatement, isKey, keyCertBytes, listingBytes, releaseBytes, revocationsBytes, sha256Hex, signer, signWith, snapshotBytes, versionBytes, yankBytes,
+	acceptedBytes, ID, InvalidStatement, isKey, keyCertBytes, listingBytes, privateSnapshotBytes, releaseBytes, revocationsBytes, sha256Hex, signer, signWith, snapshotBytes, versionBytes, yankBytes,
 	type KeyCert, type Listing, type privateKey, type Role, type Showable, type Sig,
 } from "./statements.ts";
 
@@ -244,6 +244,14 @@ export function listingLive(store: LibraryStore, l: ListingRow): boolean {
 	return l.access !== "invite" || store.repo(l.downloadRepoId)?.private === true;
 }
 
+/**
+ * Whether a listing shows publicly: live, and not an invite-only listing its developer keeps unlisted (those are in no
+ * public list, page or index; only the private index of a player with a grant has them).
+ */
+export function publiclyListed(store: LibraryStore, l: ListingRow): boolean {
+	return listingLive(store, l) && !(l.access === "invite" && !l.listed);
+}
+
 /** Whether everyone may see `what` of a listing: always for a public one; for an invite-only one, if its developer chose. */
 export function showsAll(l: ListingRow, what: Showable): boolean {
 	return l.access !== "invite" || l.shows.includes(what);
@@ -256,18 +264,44 @@ export function showsAll(l: ListingRow, what: Showable): boolean {
 export function buildSnapshot(store: LibraryStore, indexKey: ReturnType<typeof privateKey>, now: number): { issued: number; text: string; etag: string } {
 	const last = store.snapshot();
 	const issued = Math.max(Math.floor(now / 1000), (last?.issued ?? 0) + 1);
+	const body = indexBody(store, store.listings().filter(l => publiclyListed(store, l)), issued, issued + SNAPSHOT_LIFE, false);
+	const bodyText = JSON.stringify(body);
+	if (bodyText.length > INDEX_WARN_BYTES) console.warn(`Library index is ${bodyText.length} bytes: near the 4 MB clients accept`);
+	const snapshot = { issued, expires: body.expires, bodySha256: sha256Hex(Buffer.from(bodyText, "utf8")) };
+	const text = JSON.stringify({ format: 1, body: bodyText, signatures: [signWith(indexKey, snapshotBytes(snapshot))] });
+	const etag = `"${sha256Hex(text).slice(0, 32)}"`;
+	store.putSnapshot(issued, text, etag);
+	return { issued, text, etag };
+}
+
+/** How long a player's private index is good for: it's asked for again whenever the game reads the Library. */
+const PRIVATE_LIFE = 24 * 3600;
+
+/**
+ * One player's private index: the unlisted invite-only listings they hold a grant on, in the public index's format
+ * (with the details their grant lets them see), signed over a statement that names them. Not stored: made per request.
+ */
+export function buildPrivateIndex(store: LibraryStore, indexKey: ReturnType<typeof privateKey>, uuid: string, listings: ListingRow[], now: number): string {
+	const issued = Math.floor(now / 1000);
+	const body = { uuid, ...indexBody(store, listings, issued, issued + PRIVATE_LIFE, true) };
+	const bodyText = JSON.stringify(body);
+	const statement = { uuid, issued, expires: body.expires, bodySha256: sha256Hex(Buffer.from(bodyText, "utf8")) };
+	return JSON.stringify({ format: 1, body: bodyText, signatures: [signWith(indexKey, privateSnapshotBytes(statement))] });
+}
+
+function indexBody(store: LibraryStore, listings: ListingRow[], issued: number, expires: number, granted: boolean) {
 	const rev = store.latestRevocations();
-	const body = {
+	return {
 		issued,
-		expires: issued + SNAPSHOT_LIFE,
+		expires,
 		certs: store.certs().map(c => ({ key: c.key, role: c.role, ...(c.role === "index" ? { notAfter: c.notAfter } : {}), signatures: c.sigs })),
 		...(rev ? { revocations: { seq: rev.seq, keys: rev.keys, signatures: rev.sigs } } : {}),
-		addons: store.listings().filter(l => listingLive(store, l)).map(l => ({
+		addons: listings.map(l => ({
 			listing: {
 				id: l.id, revision: l.revision, repoId: l.repoId, ownerId: l.ownerId, source: l.source,
 				...(l.source === "closed" ? { downloadRepoId: l.downloadRepoId } : {}), build: l.build, provides: l.provides, keys: l.keys, signatures: l.sigs,
 			},
-			info: info(store, l),
+			info: info(store, l, granted),
 			// An invite-only listing's versions carry no address: their jars come only from the API, for accounts with a grant.
 			versions: store.versions(l.id).map(v => ({
 				version: v.version, size: v.size, sha256: v.sha256, commit: v.commit, ...(l.access === "invite" ? {} : { url: v.url }), ...(v.minecraft ? { minecraft: v.minecraft } : {}),
@@ -276,13 +310,6 @@ export function buildSnapshot(store: LibraryStore, indexKey: ReturnType<typeof p
 			yanks: store.yanks(l.id).map(y => ({ version: y.version, sha256: y.sha256, signatures: y.sigs })),
 		})),
 	};
-	const bodyText = JSON.stringify(body);
-	if (bodyText.length > INDEX_WARN_BYTES) console.warn(`Library index is ${bodyText.length} bytes: near the 4 MB clients accept`);
-	const snapshot = { issued, expires: body.expires, bodySha256: sha256Hex(Buffer.from(bodyText, "utf8")) };
-	const text = JSON.stringify({ format: 1, body: bodyText, signatures: [signWith(indexKey, snapshotBytes(snapshot))] });
-	const etag = `"${sha256Hex(text).slice(0, 32)}"`;
-	store.putSnapshot(issued, text, etag);
-	return { issued, text, etag };
 }
 
 /**
@@ -299,9 +326,9 @@ export function detailsText(store: LibraryStore, l: ListingRow, granted = false)
 }
 
 /** The display half of a listing's index entry: who and what it is, and the hashes of its icon and its details. */
-function info(store: LibraryStore, l: ListingRow) {
+function info(store: LibraryStore, l: ListingRow, granted = false) {
 	const icon = store.icon(l.id);
-	const details = detailsText(store, l);
+	const details = detailsText(store, l, granted);
 	const modules = store.versions(l.id, 1)[0]?.modules?.length ?? 0;
 	return {
 		name: l.name, description: l.description, author: l.author, ...(showsAll(l, "repo") ? { repo: l.repoName } : {}),

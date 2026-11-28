@@ -202,6 +202,8 @@ const STEPS: string[] = [
 		created    INTEGER NOT NULL,
 		PRIMARY KEY (listing_id, version, uuid)
 	)`,
+	// 9: an invite-only listing its developer keeps unlisted: in no public list or index, found only through a code.
+	`ALTER TABLE library_listings ADD COLUMN listed INTEGER NOT NULL DEFAULT 1`,
 ];
 
 export const SCHEMA_VERSION = STEPS.length;

@@ -11,7 +11,7 @@ import type { CheckRun, GitHub } from "../src/library/github.ts";
 import { createLibrary } from "../src/library/library.ts";
 import { canonicalCode, type Mojang, serverIdFor } from "../src/library/accounts.ts";
 import {
-	acceptedBytes, inviteBytes, type InviteRequest, keyCertBytes, type Lease, leaseBytes, leaseCertBytes, listingBytes, privateKey, releaseBytes, revocationsBytes, sha256Hex, type Sig, signer, signWith, snapshotBytes,
+	acceptedBytes, inviteBytes, type InviteRequest, keyCertBytes, type Lease, leaseBytes, leaseCertBytes, listingBytes, privateKey, privateSnapshotBytes, releaseBytes, revocationsBytes, sha256Hex, type Sig, signer, signWith, snapshotBytes,
 	verify, versionBytes, yankBytes, type Listing,
 } from "../src/library/statements.ts";
 import { LEASE_LIFE, openSealed, unwrapLease } from "../src/library/delivery.ts";
@@ -1207,6 +1207,89 @@ test("once a root key revokes the lease key, no lease is signed with it", async 
 	assert.equal((await req(app, "POST", "/v1/library/approvals", { kind: "revocations", doc: { ...r, signatures: [signWith(ROOT, revocationsBytes(r))] } }, ADMIN)).status, 200);
 	assert.equal(await leaseStatus(app, token), 503);
 	assert.equal((await req(app, "GET", SEALED, undefined, token)).status, 503);
+});
+
+// ---- unlisted invite-only addons ---------------------------------------------------------------------------------
+
+async function privateIndexOf(app: App, token: string) {
+	const res = await req(app, "GET", "/v1/library/private/index.json", undefined, token);
+	assert.equal(res.status, 200);
+	assert.equal(res.headers.get("cache-control"), "private, no-store");
+	const w = await res.json() as { body: string; signatures: Sig[] };
+	return { w, body: JSON.parse(w.body) as { uuid: string; issued: number; expires: number; addons: { listing: { id: string }; info: Record<string, unknown> }[] } };
+}
+
+const unlist = (app: App, now: () => number, listed = false, by = DEV) => req(app, "POST", "/v1/library/invites", invite({ action: "listed", listed }, now(), by));
+
+test("an unlisted addon is in no public list, page, index, icon or details", async () => {
+	const { app, library, now } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	library.store.putIcon("closed-addon", Buffer.from("png"));
+	assert.ok((await index(app)).body.addons.some((a: any) => a.listing.id === "closed-addon"), "listed to begin with");
+	assert.equal((await unlist(app, now)).status, 200);
+	assert.ok(!(await index(app)).body.addons.some((a: any) => a.listing.id === "closed-addon"), "not in the signed index");
+	assert.ok(!JSON.stringify((await index(app)).body).includes("closed-addon"), "not even its id");
+	const all = await (await req(app, "GET", "/v1/library/addons")).json() as { id: string }[];
+	assert.ok(!all.some(a => a.id === "closed-addon"), "not in the list the website is built from");
+	for (const path of ["/v1/library/addons/closed-addon", "/v1/library/addons/closed-addon/details.json", "/v1/library/addons/closed-addon/icon.png"]) {
+		assert.equal((await req(app, "GET", path)).status, 404, path);
+	}
+	assert.equal((await unlist(app, now, true)).status, 200);
+	assert.ok((await index(app)).body.addons.some((a: any) => a.listing.id === "closed-addon"), "listed again");
+});
+
+test("only the listing's developer can unlist it, and only an invite-only listing", async () => {
+	const { app, library, now } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	assert.equal((await unlist(app, now, false, OTHER)).status, 403, "another key");
+	const unsigned = await req(app, "POST", "/v1/library/invites", { request: { ...invite({ action: "listed", listed: false }, now()).request, listed: "no" }, signatures: [] });
+	assert.equal(unsigned.status, 400, "listed must be true or false");
+	await req(app, "POST", "/v1/library/approvals", listingDoc(), ADMIN);
+	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ id: "good-addon", action: "listed", listed: false }, now()))).status, 404, "a public listing can't be hidden");
+});
+
+test("a player's private index has exactly the unlisted addons they were let into, signed for them", async () => {
+	const { app, library, mojang, now } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	await unlist(app, now);
+	const steve = await signIn(app, mojang), alex = await signIn(app, mojang, ALEX);
+	assert.equal((await req(app, "GET", "/v1/library/private/index.json")).status, 401, "signed in only");
+	assert.deepEqual((await privateIndexOf(app, alex)).body.addons, [], "nothing for a player without a code");
+
+	await grant(app, now, steve);
+	const { w, body } = await privateIndexOf(app, steve);
+	assert.deepEqual(body.addons.map(a => a.listing.id), ["closed-addon"]);
+	assert.equal(body.uuid, PLAYER.id);
+	assert.ok(typeof body.addons[0]!.info.name === "string" && (body.addons[0]!.info.name as string).length > 0, "with its name, for the player");
+	const statement = { uuid: PLAYER.id, issued: body.issued, expires: body.expires, bodySha256: sha256Hex(Buffer.from(w.body, "utf8")) };
+	assert.ok(signer(privateSnapshotBytes(statement), w.signatures, [INDEX.publicText]), "signed by the index key over a statement naming the player");
+	assert.ok(!signer(snapshotBytes(statement), w.signatures, [INDEX.publicText]), "so it can't pass for the public index");
+	assert.ok(!signer(privateSnapshotBytes({ ...statement, uuid: ALEX.id }), w.signatures, [INDEX.publicText]), "nor for another player's");
+	assert.equal(body.expires - body.issued, 24 * 3600);
+
+	// The code installs it as for any invite-only addon, and its icon and details come with the grant.
+	await sealedOf(app, steve);
+	await leaseOf(app, steve);
+	assert.equal((await req(app, "GET", "/v1/library/private/closed-addon/icon.png", undefined, alex)).status, 403);
+
+	// A revoked player's private index loses it; a listed invite-only addon is in the public index, not this one.
+	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "revoke-grant", uuid: PLAYER.id }, now()))).status, 200);
+	assert.deepEqual((await privateIndexOf(app, steve)).body.addons, []);
+	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "restore-grant", uuid: PLAYER.id }, now()))).status, 200);
+	await unlist(app, now, true);
+	assert.deepEqual((await privateIndexOf(app, steve)).body.addons, []);
+});
+
+test("a redeemed code names the unlisted addon it let the player into", async () => {
+	const { app, library, mojang, now } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	await unlist(app, now);
+	const token = await signIn(app, mojang);
+	const code = `myr-${"Q".repeat(27)}`;
+	await req(app, "POST", "/v1/library/invites", invite({ action: "create", codeSha256: sha256Hex(canonicalCode(code)!), uses: 1, notAfter: Math.floor(now() / 1000) + 3600 }, now()));
+	const res = await req(app, "POST", "/v1/library/redeem", { code }, token);
+	assert.equal(res.status, 200);
+	assert.equal((await res.json() as { listing: string }).listing, "closed-addon");
 });
 
 /**

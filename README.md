@@ -70,6 +70,8 @@ listings and versions are current) with the index key, every hour and on each ch
 | `POST /v1/library/redeem`, `GET /v1/library/grants`, `GET /v1/library/private/:id/details.json` | a signed-in player's codes and invite-only addons |
 | `GET /v1/library/private/:id/:version/sealed` | an invite-only release, encrypted for the player asking |
 | `POST /v1/library/private/:id/:version/lease` | a week's lease that opens it, signed with the lease key; refused once the grant is gone |
+| `GET /v1/library/private/index.json` | the signed-in player's private index: the unlisted invite-only addons a code let them into, signed with the index key over a statement naming the player |
+| `GET /v1/library/private/:id/icon.png` | an invite-only addon's icon, for a player with a grant (an unlisted one has no public icon) |
 
 Invite-only jars are never served plain. A player's copy is sealed with a key of its own, and the lease that opens it
 is tied to their session and expires; the game asks for one at every online start, so a revoked grant stops the addon

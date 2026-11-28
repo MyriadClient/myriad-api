@@ -98,4 +98,16 @@ test("invite requests are spelled as the Gradle plugin spells them", async () =>
 		"myriad-library-invite:1\nid=closed-addon\naction=revoke-all\napi=https://api.myriadclient.dev\nissued=1800000000\nnonce=nonce-00000000000000000003\ninvite=7\n");
 	assert.equal(inviteBytes({ id: "closed-addon", action: "show", api: "https://api.myriadclient.dev", issued: 1800000000, nonce: "nonce-00000000000000000004", show: ["changelog", "repo"] }).toString("ascii"),
 		"myriad-library-invite:1\nid=closed-addon\naction=show\napi=https://api.myriadclient.dev\nissued=1800000000\nnonce=nonce-00000000000000000004\nshow=changelog,repo\n");
+	assert.equal(inviteBytes({ id: "closed-addon", action: "listed", api: "https://api.myriadclient.dev", issued: 1800000000, nonce: "nonce-00000000000000000005", listed: false }).toString("ascii"),
+		"myriad-library-invite:1\nid=closed-addon\naction=listed\napi=https://api.myriadclient.dev\nissued=1800000000\nnonce=nonce-00000000000000000005\nlisted=no\n");
+	assert.throws(() => inviteBytes({ id: "closed-addon", action: "listed", api: "https://api.myriadclient.dev", issued: 1800000000, nonce: "nonce-00000000000000000006" }), "listed must say yes or no");
+});
+
+test("a private index's statement names its player, and is never the public index's", async () => {
+	const { privateSnapshotBytes, snapshotBytes } = await import("../src/library/statements.ts");
+	const s = { issued: 1800000000, expires: 1800086400, bodySha256: "b".repeat(64) };
+	assert.equal(privateSnapshotBytes({ ...s, uuid: "0123456789abcdef0123456789abcdef" }).toString("ascii"),
+		"myriad-library-private-index:1\nuuid=0123456789abcdef0123456789abcdef\nissued=1800000000\nexpires=1800086400\nbody-sha256=" + "b".repeat(64) + "\n");
+	assert.notEqual(privateSnapshotBytes({ ...s, uuid: "0123456789abcdef0123456789abcdef" }).toString(), snapshotBytes(s).toString());
+	assert.throws(() => privateSnapshotBytes({ ...s, uuid: "not-a-uuid" }));
 });

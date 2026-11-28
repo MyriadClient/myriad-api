@@ -19,7 +19,7 @@ import { RateLimit } from "../rateLimit.ts";
 import { issueLease, type LeaseSigner, newContentKey, sealJar } from "./delivery.ts";
 import { detailsText, listingLive, shown, sigs } from "./rules.ts";
 import { inviteBytes, InvalidStatement, type InviteAction, type InviteRequest, NONCE, type Showable, signer, UUID } from "./statements.ts";
-import type { LibraryStore } from "./store.ts";
+import type { LibraryStore, ListingRow } from "./store.ts";
 import { contentKeyAad, jarAad, type Vault } from "./vault.ts";
 
 const MINUTE = 60_000;
@@ -265,10 +265,12 @@ export interface AccountDeps {
 	vault?: Vault;
 	/** Whether a root key has revoked `key` (the lease key, once revoked, signs no more leases). */
 	revoked?: (key: string) => boolean;
+	/** A player's private index of `listings`, signed with the index key; without an index key, none. */
+	privateIndex?: (uuid: string, listings: ListingRow[]) => string;
 }
 
 /** The accounts' routes, on the Library's app; returns the hourly housekeeping. */
-export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrigin, lease, vault, revoked = () => false }: AccountDeps): { sweep: () => void } {
+export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrigin, lease, vault, revoked = () => false, privateIndex }: AccountDeps): { sweep: () => void } {
 	const store = new AccountStore(db);
 	const linking = new RateLimit(10, MINUTE);
 	const reads = new RateLimit(120, MINUTE);
@@ -388,6 +390,7 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 			...(q.notAfter !== undefined ? { notAfter: Number(q.notAfter) } : {}), ...(q.label !== undefined ? { label: String(q.label) } : {}),
 			...(q.invite !== undefined ? { invite: Number(q.invite) } : {}), ...(q.uuid !== undefined ? { uuid: String(q.uuid) } : {}),
 			...(q.show !== undefined ? { show: Array.isArray(q.show) ? q.show.slice(0, 8).map(String) as Showable[] : [] } : {}),
+			...(typeof q.listed === "boolean" ? { listed: q.listed } : {}),
 		};
 		let bytes: Buffer;
 		try {
@@ -426,6 +429,10 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 				lib.setShows(listing.id, req.show ?? []);
 				changed();
 				return c.json({ ok: true, show: req.show ?? [] });
+			case "listed":
+				lib.setListed(listing.id, req.listed!);
+				changed();
+				return c.json({ ok: true, listed: req.listed });
 			case "grants":
 				return c.json(store.grants(listing.id).map(g => ({ ...g, created: new Date(g.created).toISOString() })));
 			case "revoke-grant":
@@ -456,6 +463,31 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 		if (!s) return c.json({ error: "Not signed in" }, 401);
 		c.header("Cache-Control", "no-store");
 		return c.json(store.grantsOf(s.uuid).filter(id => inviteListing(id)));
+	});
+
+	/**
+	 * The player's private index: the unlisted invite-only addons they hold a grant on, signed for them alone. Their game
+	 * reads it beside the public index, which never lists those addons.
+	 */
+	app.get("/v1/library/private/index.json", c => {
+		if (!reads.tryHit(who(c), now())) return tooMany(c);
+		const s = sessionOf(c);
+		if (!s) return c.json({ error: "Not signed in" }, 401);
+		if (!privateIndex) return c.json({ error: "The Library's index isn't available right now" }, 503);
+		const listings = store.grantsOf(s.uuid).map(id => inviteListing(id)).filter((l): l is ListingRow => l !== undefined && !l.listed);
+		return c.body(privateIndex(s.uuid, listings), 200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, no-store" });
+	});
+
+	/** An invite-only listing's icon, for a player with a grant (an unlisted one has no public icon). */
+	app.get("/v1/library/private/:id/icon.png", c => {
+		if (!sessionTries.tryHit(who(c), now())) return tooMany(c);
+		const s = sessionOf(c);
+		if (!s) return c.json({ error: "Not signed in" }, 401);
+		const listing = inviteListing(c.req.param("id"));
+		if (!listing || !store.hasGrant(listing.id, s.uuid)) return c.json({ error: "No access to that addon" }, 403);
+		const png = lib.icon(listing.id);
+		if (!png) return c.json({ error: "No icon" }, 404);
+		return c.body(new Uint8Array(png), 200, { "Content-Type": "image/png", "Cache-Control": "private, no-store" });
 	});
 
 	/** An invite-only listing's details as its players see them (with the changelog, whatever everyone else is shown). */

@@ -7,7 +7,7 @@ import { RateLimit } from "../rateLimit.ts";
 import type { LibraryConfig } from "./config.ts";
 import { type CheckRun, checkBody, type GitHub, webhookSignatureValid } from "./github.ts";
 import {
-	acceptCert, acceptListing, acceptRevocations, acceptVersion, acceptYank, buildSnapshot, checkId, detailsText, downloadable, listingLive, Refused, shown, showsAll, versionInfo,
+	acceptCert, acceptListing, acceptRevocations, acceptVersion, acceptYank, buildPrivateIndex, buildSnapshot, checkId, detailsText, downloadable, listingLive, publiclyListed, Refused, shown, showsAll, versionInfo,
 	revokedKeys,
 } from "./rules.ts";
 import { accountRoutes, type Mojang, realMojang } from "./accounts.ts";
@@ -117,13 +117,13 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		// The website's build reads a 404 here as "not open yet".
 		if (!indexKey && !lib.snapshot()) return c.json({ error: "The Library isn't open yet" }, 404);
 		c.header("Cache-Control", "public, max-age=300");
-		return c.json(lib.listings().filter(l => listingLive(lib, l)).map(l => summary(lib, l)));
+		return c.json(lib.listings().filter(l => publiclyListed(lib, l)).map(l => summary(lib, l)));
 	});
 
 	app.get("/v1/library/addons/:id", c => {
 		if (!reads.tryHit(who(c), now())) return tooMany(c);
 		const l = lib.listing(c.req.param("id"));
-		if (!l || !listingLive(lib, l)) return c.json({ error: "No such addon" }, 404);
+		if (!l || !publiclyListed(lib, l)) return c.json({ error: "No such addon" }, 404);
 		const yanked = new Set(lib.yanks(l.id).map(y => `${y.version}/${y.sha256}`));
 		c.header("Cache-Control", "public, max-age=300");
 		return c.json({
@@ -138,7 +138,7 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 	app.get("/v1/library/addons/:id/details.json", c => {
 		if (!reads.tryHit(who(c), now())) return tooMany(c);
 		const l = lib.listing(c.req.param("id"));
-		const text = l && listingLive(lib, l) ? detailsText(lib, l) : undefined;
+		const text = l && publiclyListed(lib, l) ? detailsText(lib, l) : undefined;
 		if (!text) return c.json({ error: "No details" }, 404);
 		return c.body(text, 200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=300" });
 	});
@@ -146,7 +146,7 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 	app.get("/v1/library/addons/:id/icon.png", c => {
 		if (!reads.tryHit(who(c), now())) return tooMany(c);
 		const l = lib.listing(c.req.param("id"));
-		const png = l && listingLive(lib, l) ? lib.icon(l.id) : undefined;
+		const png = l && publiclyListed(lib, l) ? lib.icon(l.id) : undefined;
 		if (!png) return c.json({ error: "No icon" }, 404);
 		return c.body(new Uint8Array(png), 200, { "Content-Type": "image/png", "Cache-Control": "public, max-age=3600" });
 	});
@@ -570,7 +570,8 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 	const lease = leaseSigner(config.leaseKey, config.leaseCert, config.rootKeys);
 	if ((config.leaseKey || config.leaseCert) && !lease) console.error("library: the lease key or its certificate isn't usable; invite-only addons won't be handed out");
 	const accounts = accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrigin: config.apiOrigin ?? "https://api.myriadclient.dev", lease, vault,
-		revoked: key => revokedKeys(lib, config.rootKeys).has(key) });
+		revoked: key => revokedKeys(lib, config.rootKeys).has(key),
+		privateIndex: indexKey ? (uuid, listings) => buildPrivateIndex(lib, indexKey, uuid, listings, now()) : undefined });
 
 	function start(): void {
 		setInterval(() => void tick(), 30_000).unref();
