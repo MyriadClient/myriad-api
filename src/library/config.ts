@@ -17,6 +17,10 @@ export interface LibraryConfig {
 	storageKey?: string;
 	/** The previous storage key while changing it: its values still open and are sealed again under the new one at start. */
 	storageKeyOld?: string;
+	/** The developer dashboard's GitHub OAuth app (a separate app, no repository access). No app, no dashboard sign-in. */
+	githubOAuth?: { clientId: string; clientSecret: string };
+	/** Where the dashboard is (default https://myriadclient.dev): the only origin its credentialed routes answer. */
+	dashboardOrigin?: string;
 	/** This API's public origin (default https://api.myriadclient.dev): developers' signed requests must name it. */
 	apiOrigin?: string;
 	adminTokenSha256?: string;
@@ -47,6 +51,8 @@ export function libraryConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Libr
 		leaseCert: env.LIBRARY_LEASE_CERT || undefined,
 		storageKey: env.LIBRARY_STORAGE_KEY || undefined,
 		storageKeyOld: env.LIBRARY_STORAGE_KEY_OLD || undefined,
+		githubOAuth: env.GITHUB_OAUTH_CLIENT_ID && env.GITHUB_OAUTH_CLIENT_SECRET ? { clientId: env.GITHUB_OAUTH_CLIENT_ID, clientSecret: env.GITHUB_OAUTH_CLIENT_SECRET } : undefined,
+		dashboardOrigin: env.LIBRARY_DASHBOARD_ORIGIN || undefined,
 		adminTokenSha256: hash(env.LIBRARY_ADMIN_TOKEN_SHA256),
 		builderOpenTokenSha256: hash(env.LIBRARY_BUILDER_OPEN_TOKEN_SHA256),
 		builderClosedTokenSha256: hash(env.LIBRARY_BUILDER_CLOSED_TOKEN_SHA256),

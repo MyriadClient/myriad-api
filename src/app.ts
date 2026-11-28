@@ -46,7 +46,14 @@ export function createApp(store: Store, config: Config, now: () => number = Date
 		crossOriginResourcePolicy: "cross-origin",
 		referrerPolicy: "no-referrer",
 	}));
-	app.use("/v1/*", cors({ origin: "*", allowMethods: ["GET", "POST", "DELETE"], allowHeaders: ["Content-Type", "Authorization"], maxAge: 600 }));
+	// Everything is open to any origin, without credentials, except the developer dashboard's routes: those answer the
+	// dashboard's own origin alone, with its session cookie.
+	const open = cors({ origin: "*", allowMethods: ["GET", "POST", "DELETE"], allowHeaders: ["Content-Type", "Authorization"], maxAge: 600 });
+	const dashboard = library && cors({
+		origin: o => (o === library.dashboardOrigin ? o : null), credentials: true,
+		allowMethods: ["GET", "POST"], allowHeaders: ["Content-Type", "X-Myriad-CSRF"], maxAge: 600,
+	});
+	app.use("/v1/*", (c, next) => (dashboard && c.req.path.startsWith("/v1/dev/") ? dashboard(c, next) : open(c, next)));
 
 	app.onError((err, c) => {
 		console.error(err);

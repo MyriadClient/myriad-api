@@ -32,6 +32,14 @@ answer within a few days and credit you in the fix unless you'd rather we didn't
 - **The lease key can be revoked** like any Library key: once the root-signed revocations list it, the API signs no
   more leases with it, and leases already issued end within their week. Its certificate is short-lived too; when it
   lapses (or the API stops issuing an hour before), every invite-only addon stops loading within a week.
+- **The developer dashboard** signs developers in with a separate GitHub OAuth app that asks only `read:user` and
+  `read:org` (no repository access), and only when GitHub says two-factor authentication is on. A listing is managed
+  by its repository's owner or an admin of the owning organisation (checked against GitHub at most ten minutes ago),
+  and only while its developer leaves the dashboard on: a request signed with their key turns it off, and only the key
+  turns it on. Sessions are httpOnly, Secure, SameSite=Lax `__Host-` cookies, hashed at rest, 12 hours long; every
+  change also needs the session's CSRF token and the dashboard's Origin, and only that origin gets credentialed CORS.
+  Making codes needs a sign-in in the last hour; codes are made in the browser, so only their hash arrives. The GitHub
+  token is kept only under the storage key. Every change, from the dashboard or a signed request, is logged.
 - **What that doesn't do.** The game must open the jar to run it, so a player with a grant can still get at it with
   enough effort. Sealing keeps the plain file out of the mods folder and makes grants count; it is not copy
   protection, and nothing here tries to stop debugging or memory inspection.

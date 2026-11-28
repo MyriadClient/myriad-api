@@ -204,6 +204,35 @@ const STEPS: string[] = [
 	)`,
 	// 9: an invite-only listing its developer keeps unlisted: in no public list or index, found only through a code.
 	`ALTER TABLE library_listings ADD COLUMN listed INTEGER NOT NULL DEFAULT 1`,
+	// 10: the developer dashboard. Sessions of developers signed in with GitHub (their GitHub token kept only under the
+	// storage key, for checking organisation roles), the sign-in's one-time states, a listing's switch for it, and every
+	// change to a listing's invites and access, from the dashboard or a signed request.
+	`ALTER TABLE library_listings ADD COLUMN dashboard INTEGER NOT NULL DEFAULT 1;
+	CREATE TABLE dev_sessions (
+		id           INTEGER PRIMARY KEY,
+		token_hash   TEXT NOT NULL UNIQUE,
+		github_id    INTEGER NOT NULL,
+		login        TEXT NOT NULL,
+		github_token BLOB NOT NULL,
+		csrf         TEXT NOT NULL,
+		signed_in    INTEGER NOT NULL,
+		expires      INTEGER NOT NULL,
+		orgs         TEXT NOT NULL DEFAULT '[]',
+		orgs_checked INTEGER NOT NULL DEFAULT 0
+	);
+	CREATE TABLE dev_oauth_states (
+		state_hash TEXT PRIMARY KEY,
+		created    INTEGER NOT NULL
+	);
+	CREATE TABLE library_actions (
+		id         INTEGER PRIMARY KEY,
+		listing_id TEXT NOT NULL,
+		actor      TEXT NOT NULL,
+		action     TEXT NOT NULL,
+		detail     TEXT NOT NULL,
+		at         INTEGER NOT NULL
+	);
+	CREATE INDEX library_actions_listing ON library_actions (listing_id, at)`,
 ];
 
 export const SCHEMA_VERSION = STEPS.length;

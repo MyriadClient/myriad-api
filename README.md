@@ -72,6 +72,9 @@ listings and versions are current) with the index key, every hour and on each ch
 | `POST /v1/library/private/:id/:version/lease` | a week's lease that opens it, signed with the lease key; refused once the grant is gone |
 | `GET /v1/library/private/index.json` | the signed-in player's private index: the unlisted invite-only addons a code let them into, signed with the index key over a statement naming the player |
 | `GET /v1/library/private/:id/icon.png` | an invite-only addon's icon, for a player with a grant (an unlisted one has no public icon) |
+| `GET /v1/dev/auth/github` → GitHub → `/v1/dev/auth/github/callback` | the developer dashboard's sign-in (a separate OAuth app, `read:user read:org`, two-factor required) |
+| `GET /v1/dev/session`, `POST /v1/dev/signout` | the dashboard session (an httpOnly `__Host-` cookie) and its CSRF token |
+| `GET /v1/dev/listings`, `POST /v1/dev/listings/:id/actions` | the invite-only listings the developer owns (or admins the organisation of), and the same actions as `libraryInvite`, logged |
 
 Invite-only jars are never served plain. A player's copy is sealed with a key of its own, and the lease that opens it
 is tied to their session and expires; the game asks for one at every online start, so a revoked grant stops the addon
@@ -86,6 +89,8 @@ Each part is off until its settings are set (tokens are given as SHA-256 hex has
 | `LIBRARY_INDEX_KEY` | `ed25519-private:...`, the index key (its certificate is posted to `/approvals`) |
 | `LIBRARY_LEASE_KEY`, `LIBRARY_LEASE_CERT` | `ed25519-private:...`, the key that signs leases and nothing else, and its certificate from a root key as JSON (`{"notAfter": <unix seconds>, "signatures": [...]}`, over `myriad-library-key:1` with `role=lease`). Without both, invite-only addons aren't handed out. Renew the certificate before it lapses: the API stops issuing leases an hour before, and every invite-only addon stops loading within a week of that |
 | `LIBRARY_STORAGE_KEY`, `LIBRARY_STORAGE_KEY_OLD` | 64 hex digits (`openssl rand -hex 32`): encrypts stored invite-only jars and players' copy keys. Without it, invite-only jars aren't kept or handed out. While changing it, give the previous one as `_OLD`: everything is sealed again under the new key at start, then `_OLD` can go |
+| `GITHUB_OAUTH_CLIENT_ID`, `GITHUB_OAUTH_CLIENT_SECRET` | the developer dashboard's GitHub OAuth app (its own app, with no repository access; callback `https://api.myriadclient.dev/v1/dev/auth/github/callback`). Without them (or the storage key, which keeps the GitHub tokens), nobody signs in to the dashboard |
+| `LIBRARY_DASHBOARD_ORIGIN` | where the dashboard is (`https://myriadclient.dev`): the only origin its credentialed routes answer |
 | `LIBRARY_ADMIN_TOKEN_SHA256` | the maintainer's token, hashed |
 | `LIBRARY_BUILDER_OPEN_TOKEN_SHA256`, `LIBRARY_BUILDER_CLOSED_TOKEN_SHA256` | the two builders' tokens, hashed |
 | `GITHUB_WEBHOOK_SECRET` | the Library App's webhook secret |

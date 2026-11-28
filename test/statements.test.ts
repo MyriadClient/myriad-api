@@ -101,6 +101,10 @@ test("invite requests are spelled as the Gradle plugin spells them", async () =>
 	assert.equal(inviteBytes({ id: "closed-addon", action: "listed", api: "https://api.myriadclient.dev", issued: 1800000000, nonce: "nonce-00000000000000000005", listed: false }).toString("ascii"),
 		"myriad-library-invite:1\nid=closed-addon\naction=listed\napi=https://api.myriadclient.dev\nissued=1800000000\nnonce=nonce-00000000000000000005\nlisted=no\n");
 	assert.throws(() => inviteBytes({ id: "closed-addon", action: "listed", api: "https://api.myriadclient.dev", issued: 1800000000, nonce: "nonce-00000000000000000006" }), "listed must say yes or no");
+	assert.equal(inviteBytes({ id: "closed-addon", action: "dashboard", api: "https://api.myriadclient.dev", issued: 1800000000, nonce: "nonce-00000000000000000007", dashboard: false }).toString("ascii"),
+		"myriad-library-invite:1\nid=closed-addon\naction=dashboard\napi=https://api.myriadclient.dev\nissued=1800000000\nnonce=nonce-00000000000000000007\ndashboard=off\n");
+	assert.equal(inviteBytes({ id: "closed-addon", action: "log", api: "https://api.myriadclient.dev", issued: 1800000000, nonce: "nonce-00000000000000000008" }).toString("ascii"),
+		"myriad-library-invite:1\nid=closed-addon\naction=log\napi=https://api.myriadclient.dev\nissued=1800000000\nnonce=nonce-00000000000000000008\n");
 });
 
 test("a private index's statement names its player, and is never the public index's", async () => {

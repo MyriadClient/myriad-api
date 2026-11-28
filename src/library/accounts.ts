@@ -139,6 +139,17 @@ export class AccountStore {
 				created: Number(r.created), revoked: Number(r.revoked) === 1 }));
 	}
 
+	/** Records a change to a listing's invites or access, and who made it. */
+	logAction(listingId: string, actor: string, action: string, detail: string, now: number): void {
+		this.db.prepare("INSERT INTO library_actions (listing_id, actor, action, detail, at) VALUES (?, ?, ?, ?, ?)").run(listingId, actor, action, detail.slice(0, 300), now);
+	}
+
+	/** The latest changes to a listing's invites and access, newest first. */
+	actions(listingId: string, limit: number): { actor: string; action: string; detail: string; at: number }[] {
+		return (this.db.prepare("SELECT actor, action, detail, at FROM library_actions WHERE listing_id = ? ORDER BY at DESC, id DESC LIMIT ?").all(listingId, limit) as Row[])
+			.map(r => ({ actor: String(r.actor), action: String(r.action), detail: String(r.detail), at: Number(r.at) }));
+	}
+
 	/** The content key of a player's sealed copy of a release (as stored: under the storage key), made the first time it's asked for. */
 	deliveryKey(listingId: string, version: string, uuid: string, fresh: () => Buffer, now: number): Buffer {
 		this.db.prepare("INSERT OR IGNORE INTO library_delivery_keys (listing_id, version, uuid, key, created) VALUES (?, ?, ?, ?, ?)").run(listingId, version, uuid, fresh(), now);
@@ -248,6 +259,12 @@ export class AccountStore {
 	}
 }
 
+/** What the account routes give the rest of the Library: their sweep, and the one place invite actions are done. */
+export interface AccountRoutes {
+	sweep: () => void;
+	act: (listing: ListingRow, req: InviteRequest, actor: string) => { status: 200 | 400 | 404 | 409; body: unknown };
+}
+
 export interface AccountDeps {
 	app: Hono;
 	db: DatabaseSync;
@@ -270,7 +287,7 @@ export interface AccountDeps {
 }
 
 /** The accounts' routes, on the Library's app; returns the hourly housekeeping. */
-export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrigin, lease, vault, revoked = () => false, privateIndex }: AccountDeps): { sweep: () => void } {
+export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrigin, lease, vault, revoked = () => false, privateIndex }: AccountDeps): AccountRoutes {
 	const store = new AccountStore(db);
 	const linking = new RateLimit(10, MINUTE);
 	const reads = new RateLimit(120, MINUTE);
@@ -391,6 +408,7 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 			...(q.invite !== undefined ? { invite: Number(q.invite) } : {}), ...(q.uuid !== undefined ? { uuid: String(q.uuid) } : {}),
 			...(q.show !== undefined ? { show: Array.isArray(q.show) ? q.show.slice(0, 8).map(String) as Showable[] : [] } : {}),
 			...(typeof q.listed === "boolean" ? { listed: q.listed } : {}),
+			...(typeof q.dashboard === "boolean" ? { dashboard: q.dashboard } : {}),
 		};
 		let bytes: Buffer;
 		try {
@@ -411,36 +429,70 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 		if (Math.abs(req.issued * 1000 - now()) > REQUEST_WINDOW) return c.json({ error: "The request's time is off; check your clock" }, 400);
 		if (!store.seeRequest(req.nonce, now())) return c.json({ error: "That request was already made" }, 409);
 		c.header("Cache-Control", "no-store");
+		const r = act(listing, req, `key:${keyLabel(signed)}`);
+		return c.json(r.body as object, r.status);
+	});
+
+	/** A short, stable label for the key that signed a request (its first characters), for the activity log. */
+	function keyLabel(signed: unknown): string {
+		const k = typeof signed === "string" ? signed : "";
+		return k.replace(/^ed25519:/, "").slice(0, 12) || "unknown";
+	}
+
+	/**
+	 * One invite action on a listing, whoever asks (a request signed with a developer key, or the dashboard): done and
+	 * logged the same way. `req` has passed `inviteBytes`, so its fields are well formed.
+	 */
+	function act(listing: ListingRow, req: InviteRequest, actor: string): { status: 200 | 400 | 404 | 409; body: unknown } {
+		const log = (detail: string) => store.logAction(listing.id, actor, req.action, detail, now());
 		switch (req.action) {
 			case "create": {
-				if (req.notAfter! * 1000 <= now()) return c.json({ error: "That invite would already have expired" }, 400);
+				if (req.notAfter! * 1000 <= now()) return { status: 400, body: { error: "That invite would already have expired" } };
 				const id = store.addInvite(listing.id, req.codeSha256!, req.uses!, req.notAfter! * 1000, req.label ?? "", now());
-				return id === undefined ? c.json({ error: "That code already exists; make another" }, 409) : c.json({ invite: id });
+				if (id === undefined) return { status: 409, body: { error: "That code already exists; make another" } };
+				log(`invite ${id}: ${req.uses} use${req.uses === 1 ? "" : "s"}, until ${new Date(req.notAfter! * 1000).toISOString().slice(0, 10)}${req.label ? ` (${req.label})` : ""}`);
+				return { status: 200, body: { invite: id } };
 			}
 			case "list":
-				return c.json(store.invites(listing.id).map(i => ({ ...i, expires: new Date(i.expires).toISOString(), created: new Date(i.created).toISOString() })));
+				return { status: 200, body: store.invites(listing.id).map(i => ({ ...i, expires: new Date(i.expires).toISOString(), created: new Date(i.created).toISOString() })) };
 			case "revoke":
-				return store.revokeInvite(listing.id, req.invite!) ? c.json({ ok: true }) : c.json({ error: "No such invite" }, 404);
+				if (!store.revokeInvite(listing.id, req.invite!)) return { status: 404, body: { error: "No such invite" } };
+				log(`invite ${req.invite}`);
+				return { status: 200, body: { ok: true } };
 			case "revoke-all": {
 				const n = store.revokeInviteAndGrants(listing.id, req.invite!);
-				return n === undefined ? c.json({ error: "No such invite" }, 404) : c.json({ ok: true, grantsRevoked: n });
+				if (n === undefined) return { status: 404, body: { error: "No such invite" } };
+				log(`invite ${req.invite} and the ${n} player${n === 1 ? "" : "s"} it let in`);
+				return { status: 200, body: { ok: true, grantsRevoked: n } };
 			}
 			case "show":
 				lib.setShows(listing.id, req.show ?? []);
 				changed();
-				return c.json({ ok: true, show: req.show ?? [] });
+				log((req.show ?? []).length ? `shows ${(req.show ?? []).join(", ")}` : "shows nothing beyond the modules");
+				return { status: 200, body: { ok: true, show: req.show ?? [] } };
 			case "listed":
 				lib.setListed(listing.id, req.listed!);
 				changed();
-				return c.json({ ok: true, listed: req.listed });
+				log(req.listed ? "listed" : "unlisted");
+				return { status: 200, body: { ok: true, listed: req.listed } };
+			case "dashboard":
+				lib.setDashboard(listing.id, req.dashboard!);
+				log(req.dashboard ? "dashboard on" : "dashboard off");
+				return { status: 200, body: { ok: true, dashboard: req.dashboard } };
 			case "grants":
-				return c.json(store.grants(listing.id).map(g => ({ ...g, created: new Date(g.created).toISOString() })));
+				return { status: 200, body: store.grants(listing.id).map(g => ({ ...g, created: new Date(g.created).toISOString() })) };
 			case "revoke-grant":
-				return store.revokeGrant(listing.id, req.uuid!) ? c.json({ ok: true }) : c.json({ error: "No such grant" }, 404);
+				if (!store.revokeGrant(listing.id, req.uuid!)) return { status: 404, body: { error: "No such grant" } };
+				log(`player ${req.uuid}`);
+				return { status: 200, body: { ok: true } };
 			case "restore-grant":
-				return store.restoreGrant(listing.id, req.uuid!) ? c.json({ ok: true }) : c.json({ error: "No such grant" }, 404);
+				if (!store.restoreGrant(listing.id, req.uuid!)) return { status: 404, body: { error: "No such grant" } };
+				log(`player ${req.uuid}`);
+				return { status: 200, body: { ok: true } };
+			case "log":
+				return { status: 200, body: store.actions(listing.id, 200).map(a => ({ ...a, at: new Date(a.at).toISOString() })) };
 		}
-	});
+	}
 
 	// ---- players: redeeming, grants, downloads ---------------------------------------------------------------------
 
@@ -602,5 +654,6 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 			for (const r of [linking, reads, writes, redeemsBySession, redeemsByAddress, downloads, leases, sessionTries]) r.sweep(now());
 			store.forgetOld(now());
 		},
+		act,
 	};
 }

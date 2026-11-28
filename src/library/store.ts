@@ -23,6 +23,8 @@ export interface ListingRow extends Listing {
 	shows: Showable[];
 	/** False for an invite-only listing its developer keeps out of every public list (see {@link setListed}). */
 	listed: boolean;
+	/** Whether the listing's owner may manage it from the website's dashboard (its developer's signed switch). */
+	dashboard: boolean;
 }
 
 export interface VersionRow {
@@ -183,7 +185,7 @@ export class LibraryStore {
 
 	// ---- listings ---------------------------------------------------------------------------------------------------
 
-	putListing(l: Omit<ListingRow, "paused" | "updatedAt" | "shows" | "listed">, now: number): void {
+	putListing(l: Omit<ListingRow, "paused" | "updatedAt" | "shows" | "listed" | "dashboard">, now: number): void {
 		this.db.prepare(`INSERT INTO library_listings (id, revision, repo_id, owner_id, source, download_repo_id, build, provides, keys, sigs, name, description, author, repo_name, accepted, accepted_sigs, paused, updated_at, access)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, repo_id = excluded.repo_id, owner_id = excluded.owner_id, source = excluded.source,
@@ -249,6 +251,11 @@ export class LibraryStore {
 	/** Lists an invite-only listing in the Library, or keeps it unlisted (its developer's signed choice). */
 	setListed(listingId: string, listed: boolean): void {
 		this.db.prepare("UPDATE library_listings SET listed = ? WHERE id = ?").run(listed ? 1 : 0, listingId);
+	}
+
+	/** Lets the listing's owner manage it from the dashboard, or not (its developer's signed choice). */
+	setDashboard(listingId: string, on: boolean): void {
+		this.db.prepare("UPDATE library_listings SET dashboard = ? WHERE id = ?").run(on ? 1 : 0, listingId);
 	}
 
 	/** Makes a listing invite-only, or public again. */
@@ -429,6 +436,7 @@ function listingOf(r: Row): ListingRow {
 		access: r.access === "invite" ? "invite" : "public",
 		shows: r.shows === undefined || r.shows === null ? [] : parse<unknown[]>(r.shows).filter((x): x is Showable => (SHOWABLE as readonly unknown[]).includes(x)),
 		listed: r.listed === undefined || r.listed === null || Number(r.listed) !== 0,
+		dashboard: r.dashboard === undefined || r.dashboard === null || Number(r.dashboard) !== 0,
 	};
 }
 

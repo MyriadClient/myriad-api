@@ -12,6 +12,7 @@ import {
 } from "./rules.ts";
 import { accountRoutes, type Mojang, realMojang } from "./accounts.ts";
 import { leaseSigner } from "./delivery.ts";
+import { developerRoutes, type GitHubOAuth, realGitHubOAuth } from "./developers.ts";
 import { contentKeyAad, isStored, jarAad, type Vault, vaultFrom } from "./vault.ts";
 import { approvedCheck, buildingCheck, listedCheck, queuedCheck, refusedCheck, reviewCheck } from "./checks.ts";
 import { InvalidStatement, MAX_JAR, privateKey, sha256Hex } from "./statements.ts";
@@ -37,6 +38,8 @@ export interface Library {
 	/** Starts the timers: jobs, the hourly index, forgetting old webhook deliveries. */
 	start(): void;
 	store: LibraryStore;
+	/** The developer dashboard's origin: its routes (/v1/dev/) answer credentialed CORS for it alone. */
+	dashboardOrigin: string;
 }
 
 /**
@@ -56,7 +59,7 @@ export interface Library {
  * Players (accounts.ts): sign-in, redeeming codes, and invite-only releases sealed per player with a lease.
  */
 export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: GitHub | undefined, trustedProxies: number, now: () => number = Date.now,
-	mojang: Mojang = realMojang): Library {
+	mojang: Mojang = realMojang, oauth: GitHubOAuth | undefined = config.githubOAuth && realGitHubOAuth(config.githubOAuth.clientId, config.githubOAuth.clientSecret)): Library {
 	const lib = new LibraryStore(db);
 	const vault = vaultFrom(config.storageKey, config.storageKeyOld);
 	if (config.storageKey && !vault) console.error("library: LIBRARY_STORAGE_KEY isn't 64 hex digits; invite-only jars won't be kept or handed out");
@@ -572,6 +575,9 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 	const accounts = accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrigin: config.apiOrigin ?? "https://api.myriadclient.dev", lease, vault,
 		revoked: key => revokedKeys(lib, config.rootKeys).has(key),
 		privateIndex: indexKey ? (uuid, listings) => buildPrivateIndex(lib, indexKey, uuid, listings, now()) : undefined });
+	// The developer dashboard (developers.ts): GitHub sign-in, the same invite actions, from the website.
+	const dashboardOrigin = config.dashboardOrigin ?? "https://myriadclient.dev";
+	const developers = developerRoutes({ app, db, lib, now, who, apiOrigin: config.apiOrigin ?? "https://api.myriadclient.dev", dashboardOrigin, oauth, vault, accounts });
 
 	function start(): void {
 		setInterval(() => void tick(), 30_000).unref();
@@ -579,6 +585,7 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 			reads.sweep(now());
 			writes.sweep(now());
 			accounts.sweep();
+			developers.sweep();
 			lib.forgetDeliveries(now() - 30 * 24 * HOUR);
 		}, 10 * MINUTE).unref();
 		if (indexKey) {
@@ -588,7 +595,7 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		}
 	}
 
-	return { app, tick, start, store: lib };
+	return { app, tick, start, store: lib, dashboardOrigin };
 }
 
 /**

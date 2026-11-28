@@ -184,7 +184,7 @@ export function releaseBytes(v: Omit<Version, "commit">): Buffer {
 }
 
 /** What a developer can ask of an invite-only listing's invites, with a key the listing names. */
-export type InviteAction = "create" | "list" | "revoke" | "revoke-all" | "grants" | "revoke-grant" | "restore-grant" | "show" | "listed";
+export type InviteAction = "create" | "list" | "revoke" | "revoke-all" | "grants" | "revoke-grant" | "restore-grant" | "show" | "listed" | "dashboard" | "log";
 
 /** What an invite-only listing may choose to show everyone; the module list always shows. */
 export const SHOWABLE = ["changelog", "repo"] as const;
@@ -197,7 +197,9 @@ export type Showable = (typeof SHOWABLE)[number];
  * `code-sha256` and `uses`, `not-after` and `label` (create); `invite` (revoke, and revoke-all, which also revokes every
  * grant the code made); `uuid` (revoke-grant, restore-grant); `show` (show: what everyone may see beyond the modules, a
  * sorted comma list of `changelog` and `repo`, empty for nothing); `listed` (listed: `yes` to show the addon in the
- * Library, `no` to keep it unlisted, found only by players a code let in).
+ * Library, `no` to keep it unlisted, found only by players a code let in); `dashboard` (dashboard: `on` lets the
+ * listing's owner manage it from the website after signing in with GitHub, `off` leaves it to this key alone). `log`
+ * reads what was done, by whom.
  * The code itself is never in it: the developer's tool makes the code and sends only its hash.
  */
 export interface InviteRequest {
@@ -214,6 +216,7 @@ export interface InviteRequest {
 	uuid?: string;
 	show?: Showable[];
 	listed?: boolean;
+	dashboard?: boolean;
 }
 
 export const NONCE = /^[A-Za-z0-9_-]{22,64}$/;
@@ -222,7 +225,7 @@ const LABEL = /^[ -~]{0,40}$/;
 
 export function inviteBytes(r: InviteRequest): Buffer {
 	check(ID.test(r.id), "not a mod id");
-	check(["create", "list", "revoke", "revoke-all", "grants", "revoke-grant", "restore-grant", "show", "listed"].includes(r.action), "not an invite action");
+	check(["create", "list", "revoke", "revoke-all", "grants", "revoke-grant", "restore-grant", "show", "listed", "dashboard", "log"].includes(r.action), "not an invite action");
 	check(/^https?:\/\/[a-z0-9.-]{1,253}(?::\d{1,5})?$/.test(r.api), "not an API origin");
 	positive(r.issued, "issued");
 	check(NONCE.test(r.nonce), "not a nonce");
@@ -246,6 +249,9 @@ export function inviteBytes(r: InviteRequest): Buffer {
 	} else if (r.action === "listed") {
 		check(typeof r.listed === "boolean", "listed is yes or no");
 		out += `listed=${r.listed ? "yes" : "no"}\n`;
+	} else if (r.action === "dashboard") {
+		check(typeof r.dashboard === "boolean", "dashboard is on or off");
+		out += `dashboard=${r.dashboard ? "on" : "off"}\n`;
 	}
 	return ascii(out);
 }

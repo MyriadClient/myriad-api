@@ -15,6 +15,7 @@ import {
 	verify, versionBytes, yankBytes, type Listing,
 } from "../src/library/statements.ts";
 import { LEASE_LIFE, openSealed, unwrapLease } from "../src/library/delivery.ts";
+import type { GitHubOAuth } from "../src/library/developers.ts";
 import { hashKey } from "../src/codes.ts";
 import { jarAad, vaultFrom } from "../src/library/vault.ts";
 import { migrate, SCHEMA_VERSION } from "../src/migrate.ts";
@@ -58,6 +59,24 @@ class FakeMojang implements Mojang {
 	}
 }
 
+/** GitHub, as tests want it: who each code signs in, and which organisations they're an admin of. */
+class FakeOAuth implements GitHubOAuth {
+	users = new Map<string, { id: number; login: string; twoFactor: boolean | undefined; orgs: number[] }>();
+	authorizeUrl(state: string, callback: string) {
+		return `https://github.example/authorize?state=${state}&cb=${encodeURIComponent(callback)}`;
+	}
+	async exchange(code: string) {
+		return this.users.has(code) ? `gho_token_for_${code}` : undefined;
+	}
+	async user(token: string) {
+		const u = this.users.get(token.replace("gho_token_for_", ""));
+		return u && { id: u.id, login: u.login, twoFactor: u.twoFactor };
+	}
+	async adminOrgs(token: string) {
+		return this.users.get(token.replace("gho_token_for_", ""))?.orgs ?? [];
+	}
+}
+
 function setup(over: Partial<LibraryConfig> = {}, store = new Store(":memory:")) {
 	let clock = 1_800_000_000_000;
 	const now = () => clock;
@@ -69,9 +88,10 @@ function setup(over: Partial<LibraryConfig> = {}, store = new Store(":memory:"))
 		myriadOwnerId: MYRIAD_OWNER, deployHook: undefined, rootKeys: [ROOT.publicText], submissionsPerDay: 20, ...over,
 	};
 	const mojang = new FakeMojang();
-	const library = createLibrary(store.db, config, github, 1, now, mojang);
+	const oauth = new FakeOAuth();
+	const library = createLibrary(store.db, config, github, 1, now, mojang, oauth);
 	const app = behindProxy(createApp(store, base, now, library));
-	return { app, library, github, store, mojang, advance: (ms: number) => { clock += ms; }, now };
+	return { app, library: Object.assign(library, { config }), github, store, mojang, oauth, advance: (ms: number) => { clock += ms; }, now };
 }
 
 type App = ReturnType<typeof setup>["app"];
@@ -1290,6 +1310,209 @@ test("a redeemed code names the unlisted addon it let the player into", async ()
 	const res = await req(app, "POST", "/v1/library/redeem", { code }, token);
 	assert.equal(res.status, 200);
 	assert.equal((await res.json() as { listing: string }).listing, "closed-addon");
+});
+
+// ---- the developer dashboard -------------------------------------------------------------------------------------
+
+const DASH = "https://myriadclient.dev";
+type Setup = ReturnType<typeof setup>;
+
+/** The cookies a response sets, by name, with their attributes. */
+function cookies(res: Response) {
+	const out = new Map<string, { value: string; attrs: string }>();
+	for (const line of res.headers.getSetCookie()) {
+		const [pair, ...rest] = line.split(";");
+		const i = pair!.indexOf("=");
+		out.set(pair!.slice(0, i).trim(), { value: pair!.slice(i + 1), attrs: rest.join(";").toLowerCase() });
+	}
+	return out;
+}
+
+/** Signs `code`'s GitHub user in to the dashboard; answers the session cookie (or the redirect, when refused). */
+async function dashSignIn(t: Setup, code: string) {
+	const start = await req(t.app, "GET", "/v1/dev/auth/github");
+	assert.equal(start.status, 302);
+	const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+	const stateCookie = cookies(start).get("__Host-myr_dev_state")!;
+	assert.ok(stateCookie.attrs.includes("httponly") && stateCookie.attrs.includes("secure") && stateCookie.attrs.includes("samesite=lax"));
+	const back = await req(t.app, "GET", `/v1/dev/auth/github/callback?state=${state}&code=${code}`, undefined, undefined, { cookie: `__Host-myr_dev_state=${stateCookie.value}` });
+	assert.equal(back.status, 302);
+	const session = cookies(back).get("__Host-myr_dev");
+	return { location: back.headers.get("location")!, cookie: session ? `__Host-myr_dev=${session.value}` : undefined, attrs: session?.attrs };
+}
+
+const dashGet = (t: Setup, path: string, cookie?: string) => req(t.app, "GET", path, undefined, undefined, { ...(cookie ? { cookie } : {}), origin: DASH });
+
+async function dashCsrf(t: Setup, cookie: string) {
+	return (await (await dashGet(t, "/v1/dev/session", cookie)).json() as { csrf: string }).csrf;
+}
+
+const dashAct = (t: Setup, cookie: string, csrf: string, body: Record<string, unknown>, id = "closed-addon", origin = DASH) =>
+	req(t.app, "POST", `/v1/dev/listings/${id}/actions`, body, undefined, { cookie, origin, "x-myriad-csrf": csrf });
+
+function owner(t: Setup, twoFactor: boolean | undefined = true) {
+	t.oauth.users.set("owner", { id: 200, login: "dev", twoFactor, orgs: [] });
+}
+
+test("signing in to the dashboard needs GitHub two-factor authentication", async () => {
+	const t = setup();
+	owner(t);
+	const ok = await dashSignIn(t, "owner");
+	assert.equal(ok.location, `${DASH}/dashboard/`);
+	assert.ok(ok.cookie && ok.attrs!.includes("httponly") && ok.attrs!.includes("secure") && ok.attrs!.includes("samesite=lax") && ok.attrs!.includes("path=/"));
+	const me = await (await dashGet(t, "/v1/dev/session", ok.cookie)).json() as { login: string; recent: boolean };
+	assert.equal(me.login, "dev");
+	assert.equal(me.recent, true);
+
+	for (const [what, tf] of [["2FA off", false], ["GitHub doesn't say", undefined]] as const) {
+		t.oauth.users.set("no2fa", { id: 200, login: "dev", twoFactor: tf, orgs: [] });
+		const r = await dashSignIn(t, "no2fa");
+		assert.equal(r.location, `${DASH}/dashboard/?error=2fa`, what);
+		assert.equal(r.cookie, undefined, what);
+	}
+	assert.equal((await dashGet(t, "/v1/dev/session")).status, 401);
+});
+
+test("a sign-in's state is this browser's and works once", async () => {
+	const t = setup();
+	owner(t);
+	const start = await req(t.app, "GET", "/v1/dev/auth/github");
+	const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+	const mine = cookies(start).get("__Host-myr_dev_state")!.value;
+	const back = (s: string, c: string) => req(t.app, "GET", `/v1/dev/auth/github/callback?state=${s}&code=owner`, undefined, undefined, { cookie: `__Host-myr_dev_state=${c}` });
+	assert.equal((await back(state, "someone-elses")).headers.get("location"), `${DASH}/dashboard/?error=expired`, "another browser's state");
+	const start2 = await req(t.app, "GET", "/v1/dev/auth/github");
+	const s2 = new URL(start2.headers.get("location")!).searchParams.get("state")!, c2 = cookies(start2).get("__Host-myr_dev_state")!.value;
+	assert.equal((await back(s2, c2)).headers.get("location"), `${DASH}/dashboard/`);
+	assert.equal((await back(s2, c2)).headers.get("location"), `${DASH}/dashboard/?error=expired`, "used once");
+	t.advance(11 * 60_000);
+	assert.equal((await back(state, mine)).headers.get("location"), `${DASH}/dashboard/?error=expired`, "too old");
+});
+
+test("without the OAuth app or the storage key nobody signs in to the dashboard", async () => {
+	const noKey = setup({ storageKey: undefined });
+	assert.equal((await req(noKey.app, "GET", "/v1/dev/auth/github")).headers.get("location"), `${DASH}/dashboard/?error=unavailable`, "no storage key");
+	// No OAuth app configured: the library made without one.
+	const t = setup();
+	const bare = createLibrary(t.store.db, { ...t.library.config, githubOAuth: undefined } as LibraryConfig, undefined, 1, t.now, t.mojang, undefined);
+	const app = behindProxy(createApp(t.store, base, t.now, bare));
+	assert.equal((await req(app, "GET", "/v1/dev/auth/github")).headers.get("location"), `${DASH}/dashboard/?error=unavailable`, "no OAuth app");
+});
+
+test("the GitHub token is kept only under the storage key", async () => {
+	const t = setup();
+	owner(t);
+	await dashSignIn(t, "owner");
+	const rows = JSON.stringify(t.store.db.prepare("SELECT * FROM dev_sessions").all(), (_k, v) => (v instanceof Uint8Array ? Buffer.from(v).toString("latin1") : v));
+	assert.ok(!rows.includes("gho_token_for_owner"));
+});
+
+test("the dashboard shows a developer exactly the invite-only listings their GitHub account or organisation owns", async () => {
+	const t = setup();
+	await inviteOnly(t.app, t.library, Buffer.alloc(1000, 7));
+	owner(t);
+	t.oauth.users.set("stranger", { id: 999, login: "stranger", twoFactor: true, orgs: [] });
+	t.oauth.users.set("orgadmin", { id: 555, login: "orgadmin", twoFactor: true, orgs: [200] });
+	const ids = async (code: string) => (await (await dashGet(t, "/v1/dev/listings", (await dashSignIn(t, code)).cookie)).json() as { id: string }[]).map(l => l.id);
+	assert.deepEqual(await ids("owner"), ["closed-addon"]);
+	assert.deepEqual(await ids("stranger"), []);
+	assert.deepEqual(await ids("orgadmin"), ["closed-addon"], "an admin of the owning organisation");
+	await req(t.app, "POST", "/v1/library/approvals", listingDoc(), ADMIN);
+	assert.ok(!(await ids("owner")).includes("good-addon"), "a public listing has nothing to manage here");
+
+	// An organisation role is asked of GitHub again after ten minutes: a removed admin loses it then.
+	const admin = (await dashSignIn(t, "orgadmin")).cookie!;
+	t.oauth.users.get("orgadmin")!.orgs = [];
+	assert.equal((await (await dashGet(t, "/v1/dev/listings", admin)).json() as unknown[]).length, 1, "still within ten minutes");
+	t.advance(11 * 60_000);
+	assert.equal((await (await dashGet(t, "/v1/dev/listings", admin)).json() as unknown[]).length, 0);
+
+	// A repository moved to another owner isn't its old owner's to manage (the maintainer checks it first).
+	t.library.store.putRepo({ id: 101, installationId: 5, ownerId: 777, fullName: "someone/closed-addon", private: true }, 1);
+	assert.deepEqual(await ids("owner"), []);
+});
+
+test("dashboard changes need the dashboard's origin and the session's CSRF token, and are logged", async () => {
+	const t = setup();
+	await inviteOnly(t.app, t.library, Buffer.alloc(1000, 7));
+	owner(t);
+	const { cookie } = await dashSignIn(t, "owner");
+	const csrf = await dashCsrf(t, cookie!);
+	const create = { action: "create", codeSha256: "c".repeat(64), uses: 3, notAfter: Math.floor(t.now() / 1000) + 3600, label: "web" };
+	assert.equal((await dashAct(t, cookie!, csrf, create, "closed-addon", "https://evil.example")).status, 403, "another origin");
+	assert.equal((await dashAct(t, cookie!, "x".repeat(csrf.length), create)).status, 403, "a wrong token");
+	assert.equal((await req(t.app, "POST", "/v1/dev/listings/closed-addon/actions", create, undefined, { cookie: cookie!, origin: DASH })).status, 403, "no token");
+	assert.equal((await req(t.app, "POST", "/v1/dev/listings/closed-addon/actions", create, undefined, { origin: DASH, "x-myriad-csrf": csrf })).status, 401, "no session");
+	const made = await dashAct(t, cookie!, csrf, create);
+	assert.equal(made.status, 200);
+	const list = await (await dashAct(t, cookie!, csrf, { action: "list" })).json() as { label: string; usesLeft: number }[];
+	assert.deepEqual(list.map(i => [i.label, i.usesLeft]), [["web", 3]]);
+	assert.equal((await dashAct(t, cookie!, csrf, { action: "listed", listed: false })).status, 200);
+	assert.equal(t.library.store.listing("closed-addon")!.listed, false);
+	assert.equal((await dashAct(t, cookie!, csrf, { action: "create", codeSha256: "nope" })).status, 400, "the same checks as a signed request");
+	assert.equal((await dashAct(t, cookie!, csrf, { action: "dashboard", dashboard: true })).status, 400, "the dashboard can't switch itself");
+	assert.equal((await dashAct(t, cookie!, csrf, create, "good-addon")).status, 404);
+
+	const log = await (await dashAct(t, cookie!, csrf, { action: "log" })).json() as { actor: string; action: string; detail: string }[];
+	assert.deepEqual(log.map(l => [l.actor, l.action]), [["github:dev", "listed"], ["github:dev", "create"]]);
+	assert.match(log[1]!.detail, /3 uses/);
+});
+
+test("making codes from the dashboard needs a sign-in in the last hour", async () => {
+	const t = setup();
+	await inviteOnly(t.app, t.library, Buffer.alloc(1000, 7));
+	owner(t);
+	const { cookie } = await dashSignIn(t, "owner");
+	const csrf = await dashCsrf(t, cookie!);
+	t.advance(61 * 60_000);
+	const r = await dashAct(t, cookie!, csrf, { action: "create", codeSha256: "d".repeat(64), uses: 1, notAfter: Math.floor(t.now() / 1000) + 3600, label: "" });
+	assert.equal(r.status, 403);
+	assert.equal((await r.json() as { reauth?: boolean }).reauth, true);
+	assert.equal((await dashAct(t, cookie!, csrf, { action: "list" })).status, 200, "anything else still works");
+	t.advance(11 * 60 * 60_000);
+	assert.equal((await dashGet(t, "/v1/dev/session", cookie)).status, 401, "a session lasts 12 hours");
+});
+
+test("a developer turns the dashboard off with their signing key, and only the key turns it on", async () => {
+	const t = setup();
+	await inviteOnly(t.app, t.library, Buffer.alloc(1000, 7));
+	owner(t);
+	const { cookie } = await dashSignIn(t, "owner");
+	const csrf = await dashCsrf(t, cookie!);
+	assert.equal((await req(t.app, "POST", "/v1/library/invites", invite({ action: "dashboard", dashboard: false }, t.now()))).status, 200);
+	const r = await dashAct(t, cookie!, csrf, { action: "list" });
+	assert.equal(r.status, 403);
+	assert.match((await r.json() as { error: string }).error, /signing key/);
+	assert.equal((await req(t.app, "POST", "/v1/library/invites", invite({ action: "dashboard", dashboard: true }, t.now(), OTHER))).status, 403, "not another key");
+	assert.equal((await req(t.app, "POST", "/v1/library/invites", invite({ action: "dashboard", dashboard: true }, t.now()))).status, 200);
+	assert.equal((await dashAct(t, cookie!, csrf, { action: "list" })).status, 200);
+	// The signed requests are in the log too, under the key that made them.
+	const log = await (await req(t.app, "POST", "/v1/library/invites", invite({ action: "log" }, t.now()))).json() as { actor: string; action: string }[];
+	assert.deepEqual(log.map(l => l.action), ["dashboard", "dashboard"]);
+	assert.ok(log.every(l => l.actor.startsWith("key:")));
+});
+
+test("only the dashboard's origin gets credentialed CORS, and only on its routes", async () => {
+	const t = setup();
+	const pre = (path: string, origin: string) => t.app.request(path, { method: "OPTIONS", headers: { origin, "access-control-request-method": "POST", "access-control-request-headers": "content-type,x-myriad-csrf" } });
+	const ok = await pre("/v1/dev/listings/x/actions", DASH);
+	assert.equal(ok.headers.get("access-control-allow-origin"), DASH);
+	assert.equal(ok.headers.get("access-control-allow-credentials"), "true");
+	const evil = await pre("/v1/dev/listings/x/actions", "https://evil.example");
+	assert.ok(evil.headers.get("access-control-allow-origin") !== "https://evil.example" && evil.headers.get("access-control-allow-origin") !== "*");
+	const open = await t.app.request("/v1/index.json", { headers: { origin: "https://anyone.example" } });
+	assert.equal(open.headers.get("access-control-allow-origin"), "*");
+	assert.equal(open.headers.get("access-control-allow-credentials"), null);
+});
+
+test("signing out of the dashboard ends the session, and needs the CSRF token", async () => {
+	const t = setup();
+	owner(t);
+	const { cookie } = await dashSignIn(t, "owner");
+	const csrf = await dashCsrf(t, cookie!);
+	assert.equal((await req(t.app, "POST", "/v1/dev/signout", undefined, undefined, { cookie: cookie!, origin: DASH })).status, 403);
+	assert.equal((await req(t.app, "POST", "/v1/dev/signout", undefined, undefined, { cookie: cookie!, origin: DASH, "x-myriad-csrf": csrf })).status, 200);
+	assert.equal((await dashGet(t, "/v1/dev/session", cookie)).status, 401);
 });
 
 /**
