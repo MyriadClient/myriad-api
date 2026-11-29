@@ -213,6 +213,9 @@ export function developerRoutes({ app, db, lib, now, who, apiOrigin, dashboardOr
 			orgs = []; // GitHub unreachable, or the token gone: no organisation counts until it can be asked
 		}
 		store.setOrgs(s.id, orgs, now());
+		// This request's copy too: otherwise every listing it checks asks GitHub again.
+		s.orgs = orgs;
+		s.orgsChecked = now();
 		return orgs;
 	};
 
@@ -240,7 +243,9 @@ export function developerRoutes({ app, db, lib, now, who, apiOrigin, dashboardOr
 		const mine = getCookie(c, STATE_COOKIE) ?? "";
 		deleteCookie(c, STATE_COOKIE, { path: "/", secure: true });
 		// The state must be this browser's (its cookie) and one this API made, once: no one else's sign-in lands here.
-		const sameBrowser = state.length > 0 && state.length === mine.length && timingSafeEqual(Buffer.from(state), Buffer.from(mine));
+		// Only the shape this API makes (43 base64url characters), so the byte lengths match before the constant-time compare.
+		const STATE = /^[A-Za-z0-9_-]{43}$/;
+		const sameBrowser = STATE.test(state) && STATE.test(mine) && timingSafeEqual(Buffer.from(state), Buffer.from(mine));
 		if (!sameBrowser || !store.takeState(sha256(state), now()) || !/^[A-Za-z0-9_-]{1,100}$/.test(code)) return c.redirect(dashboard("expired"), 302);
 		let token: string | undefined, user: Awaited<ReturnType<GitHubOAuth["user"]>>;
 		try {

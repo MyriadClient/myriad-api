@@ -417,14 +417,15 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 			return c.json({ error: e instanceof InvalidStatement ? e.message : "Not an invite request" }, 400);
 		}
 		const listing = managedListing(req.id);
-		if (!listing) return c.json({ error: "No invite-only listing with that id" }, 404);
 		let signed;
 		try {
-			signed = signer(bytes, sigs(b?.signatures), listing.keys);
+			signed = listing ? signer(bytes, sigs(b?.signatures), listing.keys) : undefined;
 		} catch {
 			signed = undefined;
 		}
-		if (!signed) return c.json({ error: "Not signed by a developer key this listing names" }, 403);
+		// One answer for "no such listing" and "not its developer's signature": nobody learns an unlisted addon exists
+		// without its developer's key.
+		if (!listing || !signed) return c.json({ error: "Not signed by a developer key of an invite-only listing with that id" }, 403);
 		if (req.api !== apiOrigin) return c.json({ error: `That request was made for ${req.api}, not this API` }, 400);
 		if (Math.abs(req.issued * 1000 - now()) > REQUEST_WINDOW) return c.json({ error: "The request's time is off; check your clock" }, 400);
 		if (!store.seeRequest(req.nonce, now())) return c.json({ error: "That request was already made" }, 409);
@@ -448,6 +449,7 @@ export function accountRoutes({ app, db, lib, mojang, now, who, changed, apiOrig
 		switch (req.action) {
 			case "create": {
 				if (req.notAfter! * 1000 <= now()) return { status: 400, body: { error: "That invite would already have expired" } };
+				if (req.notAfter! * 1000 > now() + 5 * 365 * 24 * 60 * 60 * 1000) return { status: 400, body: { error: "An invite can last five years at most" } };
 				const id = store.addInvite(listing.id, req.codeSha256!, req.uses!, req.notAfter! * 1000, req.label ?? "", now());
 				if (id === undefined) return { status: 409, body: { error: "That code already exists; make another" } };
 				log(`invite ${id}: ${req.uses} use${req.uses === 1 ? "" : "s"}, until ${new Date(req.notAfter! * 1000).toISOString().slice(0, 10)}${req.label ? ` (${req.label})` : ""}`);

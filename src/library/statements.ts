@@ -234,6 +234,8 @@ export function inviteBytes(r: InviteRequest): Buffer {
 		check(SHA256.test(r.codeSha256 ?? ""), "not a code hash");
 		check(positive(r.uses, "uses") <= 10_000, "too many uses");
 		positive(r.notAfter, "not-after");
+		// Seconds, and well inside what a Date can hold: an invite can't be made to outlive the log or break the list.
+		check((r.notAfter as number) < 8_000_000_000, "not-after is too far ahead");
 		check(LABEL.test(r.label ?? "") && !(r.label ?? "").includes("="), "a label is up to 40 plain characters");
 		out += `code-sha256=${r.codeSha256}\nuses=${r.uses}\nnot-after=${r.notAfter}\nlabel=${r.label ?? ""}\n`;
 	} else if (r.action === "revoke" || r.action === "revoke-all") {

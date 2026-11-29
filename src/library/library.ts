@@ -27,6 +27,10 @@ const MAX_ICON = 64 * 1024;
 /** Builds running at once: all together, and for one installation, so one account can't hold every builder. */
 const MAX_BUILDS = 6;
 const MAX_BUILDS_EACH = 2;
+/** How long a dispatched build holds a builder slot and may report back (the builders' own timeouts end a run sooner). */
+const BUILD_WINDOW = 2 * HOUR;
+/** The most of a build's report that's kept: a real addon's is a few kilobytes. */
+const MAX_REPORT = 256 * 1024;
 
 /** A dispatch that waits for a free builder. */
 class Busy extends Error {}
@@ -282,7 +286,7 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		if (!builder) return c.json({ error: "Not allowed" }, 403);
 		const sub = lib.submission(Number(c.req.param("id")));
 		if (!sub || sub.builder !== builder || !["queued", "building"].includes(sub.status)) return c.json({ error: "No such build" }, 404);
-		if (!sub.dispatchedAt || now() - sub.dispatchedAt > 6 * HOUR) return c.json({ error: "That build has run out of time" }, 410);
+		if (!sub.dispatchedAt || now() - sub.dispatchedAt > BUILD_WINDOW) return c.json({ error: "That build has run out of time" }, 410);
 		return { sub, builder };
 	};
 
@@ -341,7 +345,18 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		return lib.checkPosted(Number(c.req.param("id")), seq, runId, head, now()) ? c.json({ ok: true }) : c.json({ error: "No such check run" }, 404);
 	});
 
-	app.post("/v1/library/builds/:id/result", bodyLimit({ maxSize: 1024 * 1024, onError: c => c.json({ error: "Too big" }, 413) }), async c => {
+	/** A build whose result can't be taken (its report too big): failed, so it frees its builder slot at once. */
+	const tooBig = (b: { sub: SubmissionRow; builder: Builder }) => {
+		const reason = "The build's report was too big to keep (a description, entrypoints or mixins list far larger than an addon's).";
+		lib.updateSubmission(b.sub.id, { status: "failed", reason }, now());
+		check(b.sub.id, refusedCheck(b.sub.tag, reason, null, "checks"));
+	};
+
+	app.post("/v1/library/builds/:id/result", bodyLimit({ maxSize: 1024 * 1024, onError: c => {
+		const b = buildFor(c);
+		if (!(b instanceof Response)) tooBig(b);
+		return c.json({ error: "Too big" }, 413);
+	} }), async c => {
 		const b = buildFor(c);
 		if (b instanceof Response) return b;
 		const body = await jsonBody(c);
@@ -349,7 +364,10 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		const t = now();
 		const report = body.report && typeof body.report === "object" ? body.report : {};
 		const icon = iconOf(body.icon);
-		if (JSON.stringify(report).length > 768 * 1024) return c.json({ error: "Report too big" }, 413);
+		if (JSON.stringify(report).length > MAX_REPORT) {
+			tooBig(b);
+			return c.json({ error: "Report too big" }, 413);
+		}
 		const stored = { ...report, ...(icon ? { icon: icon.toString("base64") } : {}) };
 		if (body.outcome === "signed") {
 			if (b.builder !== "open") return c.json({ error: "Not allowed" }, 403);
@@ -566,7 +584,7 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		if (!sub) return;
 		if (kind === "dispatch") {
 			if (sub.status !== "queued") return;
-			const since = now() - 6 * HOUR;
+			const since = now() - BUILD_WINDOW;
 			const repo = lib.repo(sub.repoId);
 			if (lib.activeBuilds(since) >= MAX_BUILDS || (repo && lib.activeBuilds(since, repo.installationId) >= MAX_BUILDS_EACH)) throw new Busy();
 			await github.dispatch(sub.builder === "open" ? config.builderOpenRepo : config.builderClosedRepo, "build.yml", { submission: String(sub.id) });
@@ -587,7 +605,12 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 					await runJob(job.kind, job.payload);
 					lib.finishJob(job.id);
 				} catch (e) {
-					if (e instanceof Busy) continue; // waits for a free builder, without counting as a failure
+					if (e instanceof Busy) {
+						// Waits for a free builder without counting as a failure, behind the other jobs: a queue of waiting
+						// builds can't keep check runs and website deploys from running.
+						lib.deferJob(job.id, now() + MINUTE);
+						continue;
+					}
 					const giveUp = job.attempts + 1 >= 6;
 					lib.retryJob(job.id, e instanceof Error ? e.message : String(e), now() + 2 ** job.attempts * MINUTE, giveUp);
 					if (giveUp) console.error(`library job ${job.kind} gave up`, e);

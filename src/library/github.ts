@@ -77,7 +77,9 @@ export class RealGitHub implements GitHub {
 		if (!REPO.test(builderRepo) || !["build.yml", "checks.yml"].includes(workflow)) throw new Error("odd builder repository or workflow");
 		const id = this.config.dispatchInstallationId;
 		if (!Number.isSafeInteger(id) || id <= 0) throw new Error("not an installation");
-		const r = await this.call(appJwt(this.config.dispatchAppId, this.config.dispatchAppKey), "POST", `/app/installations/${id}/access_tokens`, undefined, "Bearer") as { token?: unknown };
+		// Only what a dispatch needs: this one builder repository, and starting its workflows.
+		const scope = { repositories: [builderRepo.split("/")[1]], permissions: { actions: "write" } };
+		const r = await this.call(appJwt(this.config.dispatchAppId, this.config.dispatchAppKey), "POST", `/app/installations/${id}/access_tokens`, scope, "Bearer") as { token?: unknown };
 		if (typeof r?.token !== "string") throw new Error("GitHub gave no token");
 		await this.call(r.token, "POST", `/repos/${builderRepo}/actions/workflows/${workflow}/dispatches`, { ref: "main", inputs });
 	}

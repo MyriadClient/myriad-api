@@ -551,13 +551,28 @@ test("a website deploy Coolify skipped (a build of the same commit already runni
 	}
 });
 
+test("a build whose report is too big fails at once and frees its builder", async () => {
+	const { app, library, github, advance } = setup();
+	await ready(app);
+	for (const tag of ["v1.0.0", "v1.0.1", "v1.0.2"]) await hook(app, "release", released(100, "dev/good-addon", tag));
+	await library.tick();
+	assert.equal(github.dispatched.length, 2);
+	const huge = { outcome: "failed", reason: "x", report: { description: "a".repeat(300 * 1024) } };
+	assert.equal((await req(app, "POST", "/v1/library/builds/1/result", huge, OPEN)).status, 413);
+	assert.equal(library.store.submission(1)?.status, "failed", "not left building for hours");
+	advance(61_000);
+	await library.tick();
+	assert.equal(github.dispatched.length, 3, "its slot went to the next build");
+});
+
 test("one installation can't hold more than two builders at once", async () => {
-	const { app, library, github } = setup();
+	const { app, library, github, advance } = setup();
 	await ready(app);
 	for (const tag of ["v1.0.0", "v1.0.1", "v1.0.2"]) await hook(app, "release", released(100, "dev/good-addon", tag));
 	await library.tick();
 	assert.equal(github.dispatched.length, 2);
 	await req(app, "POST", "/v1/library/builds/1/result", { outcome: "failed", reason: "x" }, OPEN);
+	advance(61_000); // a waiting build is asked about again a minute later
 	await library.tick();
 	assert.equal(github.dispatched.length, 3, "the third goes once one finishes");
 });
@@ -684,6 +699,19 @@ test("an invite-only listing's index entry has no download address", async () =>
 	assert.equal((await req(app, "POST", "/v1/library/approvals", { ...open, doc: { ...open.doc, access: "invite" } }, ADMIN)).status, 422, "only closed listings");
 });
 
+test("an invite can't be made to last for ever (or past what a date holds)", async () => {
+	const { app, library, now } = setup();
+	await inviteOnly(app, library, Buffer.alloc(1000, 7));
+	const code = (n: number) => sha256Hex(canonicalCode(`MYR-ABCDE-FGHIJ-KLMNO-PQRST-UVWXY-${"234"[n]}${"567"[n]}`)!);
+	const at = (seconds: number, n: number) => req(app, "POST", "/v1/library/invites", invite({ action: "create", codeSha256: code(n), uses: 1, notAfter: seconds }, now()));
+	const ok = invite({ action: "create", codeSha256: code(0), uses: 1, notAfter: Math.floor(now() / 1000) + 3600 }, now()) as { request: Record<string, unknown> };
+	const huge = { ...ok, request: { ...ok.request, notAfter: 9_000_000_000_000 } };
+	assert.equal((await req(app, "POST", "/v1/library/invites", huge)).status, 400, "far past what a Date holds: refused before anything else");
+	assert.equal((await at(Math.floor(now() / 1000) + 6 * 365 * 86400, 1)).status, 400, "more than five years");
+	assert.equal((await at(Math.floor(now() / 1000) + 365 * 86400, 2)).status, 200, "a year is fine");
+	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "list" }, now()))).status, 200, "the list still reads");
+});
+
 test("developers manage invites with signed requests; codes are only ever hashes", async () => {
 	const { app, library, now } = setup();
 	await inviteOnly(app, library, Buffer.alloc(1000, 7));
@@ -696,7 +724,7 @@ test("developers manage invites with signed requests; codes are only ever hashes
 	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "list" }, now(), OTHER))).status, 403, "a stranger's key");
 	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ action: "list" }, now() - 10 * 60_000))).status, 400, "a stale request");
 	const tampered = invite({ action: "list" }, now());
-	assert.equal((await req(app, "POST", "/v1/library/invites", { ...tampered, request: { ...tampered.request, id: "good-addon" } })).status, 404);
+	assert.equal((await req(app, "POST", "/v1/library/invites", { ...tampered, request: { ...tampered.request, id: "good-addon" } })).status, 403);
 	const list = await (await req(app, "POST", "/v1/library/invites", invite({ action: "list" }, now()))).json() as { id: number; usesLeft: number; label: string }[];
 	assert.deepEqual(list.map(i => [i.usesLeft, i.label]), [[2, "friends"]]);
 	assert.ok(!JSON.stringify(library.store.db.prepare("SELECT * FROM library_invites").all()).includes("ABCDE"), "the code isn't stored");
@@ -1322,7 +1350,7 @@ test("only the listing's developer can unlist it, and only an invite-only listin
 	const unsigned = await req(app, "POST", "/v1/library/invites", { request: { ...invite({ action: "listed", listed: false }, now()).request, listed: "no" }, signatures: [] });
 	assert.equal(unsigned.status, 400, "listed must be true or false");
 	await req(app, "POST", "/v1/library/approvals", listingDoc(), ADMIN);
-	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ id: "good-addon", action: "listed", listed: false }, now()))).status, 404, "a public listing can't be hidden");
+	assert.equal((await req(app, "POST", "/v1/library/invites", invite({ id: "good-addon", action: "listed", listed: false }, now()))).status, 403, "a public listing can't be hidden (and isn't told apart from none)");
 });
 
 test("a player's private index has exactly the unlisted addons they were let into, signed for them", async () => {

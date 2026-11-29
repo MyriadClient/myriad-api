@@ -440,6 +440,11 @@ export class LibraryStore {
 			.map(r => ({ id: Number(r.id), kind: String(r.kind), attempts: Number(r.attempts), runAfter: Number(r.run_after), done: Number(r.done), error: r.error == null ? null : String(r.error) }));
 	}
 
+	/** Moves a job that has to wait (no free builder) later, without counting an attempt. */
+	deferJob(id: number, runAfter: number): void {
+		this.db.prepare("UPDATE library_jobs SET run_after = ? WHERE id = ?").run(runAfter, id);
+	}
+
 	finishJob(id: number): void {
 		this.db.prepare("UPDATE library_jobs SET done = 1 WHERE id = ?").run(id);
 	}
