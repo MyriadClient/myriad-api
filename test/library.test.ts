@@ -522,6 +522,35 @@ test("deploys are debounced", async () => {
 	assert.equal(library.store.dueJobs(Number.MAX_SAFE_INTEGER).filter(j => j.kind === "deploy").length, 1);
 });
 
+test("a website deploy Coolify skipped (a build of the same commit already running) is tried again", async () => {
+	const { app, library, advance } = setup({ deployHook: "https://example.invalid/hook?uuid=x&force=false" });
+	await ready(app);
+	await req(app, "POST", "/v1/library/approvals", listingDoc(), ADMIN);
+	const asked: string[] = [];
+	let answer = { deployments: [{ message: "Deployment already queued for this commit.", deployment_uuid: "old" }] };
+	const real = globalThis.fetch;
+	globalThis.fetch = (async (url: string | URL) => {
+		asked.push(String(url));
+		return new Response(JSON.stringify(answer), { status: 200 });
+	}) as typeof fetch;
+	try {
+		const deploy = () => library.store.recentJobs(50).find(j => j.kind === "deploy")!;
+		advance(11 * 60 * 1000);
+		await library.tick();
+		assert.equal(asked.length, 1);
+		assert.ok(new URL(asked[0]!).searchParams.get("force") === "true", "always a forced build");
+		assert.equal(deploy().done, 0, "skipped: still waiting");
+		assert.match(deploy().error ?? "", /already queued/);
+		answer = { deployments: [{ message: "Application deployment queued.", deployment_uuid: "new" }] };
+		advance(2 * 60 * 1000);
+		await library.tick();
+		assert.equal(asked.length, 2);
+		assert.equal(deploy().done, 1);
+	} finally {
+		globalThis.fetch = real;
+	}
+});
+
 test("one installation can't hold more than two builders at once", async () => {
 	const { app, library, github } = setup();
 	await ready(app);

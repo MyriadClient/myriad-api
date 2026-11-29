@@ -551,6 +551,10 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 				headers: config.deployToken ? { Authorization: `Bearer ${config.deployToken}` } : {},
 			});
 			if (!res.ok) throw new Error(`deploy hook: HTTP ${res.status}`);
+			// Coolify answers 200 even when it skips the request because a deployment of the same commit is already running
+			// or queued (that build may have started before this Library change): try again once it's done.
+			const said = (await res.text().catch(() => "")).slice(0, 4096);
+			if (/already (queued|in progress|running)/i.test(said)) throw new Error(`deploy hook skipped: ${said.slice(0, 300)}`);
 			return;
 		}
 		if (!github) throw new Error("GitHub isn't set up");
