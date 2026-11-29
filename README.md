@@ -98,5 +98,5 @@ Each part is off until its settings are set (tokens are given as SHA-256 hex has
 | `GITHUB_DISPATCH_APP_ID`, `GITHUB_DISPATCH_PRIVATE_KEY`, `GITHUB_DISPATCH_INSTALLATION_ID` | the private App that starts builder runs |
 | `LIBRARY_BUILDER_OPEN_REPO`, `LIBRARY_BUILDER_CLOSED_REPO` | `MyriadClient/myriad-builder`, `MyriadClient/myriad-builder-private` |
 | `MYRIAD_OWNER_ID` | GitHub's number for the MyriadClient organisation (its repositories may use Myriad's reserved ids) |
-| `WEBSITE_DEPLOY_HOOK`, `WEBSITE_DEPLOY_TOKEN` | rebuild the website when listings change (at most every ten minutes) |
+| `WEBSITE_DEPLOY_HOOK`, `WEBSITE_DEPLOY_TOKEN` | optional, and not needed by Myriad's website, which reads the Library live: rebuild a statically built site when listings change (at most every ten minutes) |
 | `LIBRARY_SUBMISSIONS_PER_DAY` | releases one installation may submit a day (20) |
