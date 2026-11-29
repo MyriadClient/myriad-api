@@ -321,7 +321,7 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 	app.get("/v1/library/checks", c => {
 		const no = closedBuilder(c);
 		if (no) return no;
-		return c.json(lib.pendingChecks(50).flatMap(p => {
+		return c.json(lib.pendingChecks(50, now()).flatMap(p => {
 			const repo = lib.repo(p.submission.repoId);
 			if (!repo || repo.removed) return [];
 			return [{
@@ -545,7 +545,7 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		}
 		if (!github) throw new Error("GitHub isn't set up");
 		if (kind === "checks") {
-			if (lib.pendingChecks(1).length > 0) await github.dispatch(config.builderClosedRepo, "checks.yml", {});
+			if (lib.pendingChecks(1, now()).length > 0) await github.dispatch(config.builderClosedRepo, "checks.yml", {});
 			return;
 		}
 		const sub = lib.submission(Number(payload?.submission));

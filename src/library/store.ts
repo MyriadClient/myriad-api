@@ -1,6 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import { SHOWABLE, type KeyCert, type Listing, type Role, type Showable, type Sig, type Source } from "./statements.ts";
 
+/** How long a check run may wait to be posted before it is dropped. */
+const CHECK_PATIENCE_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** A listing as stored: the signed fields, their signatures, and what's shown about it (unsigned). */
 export interface ListingRow extends Listing {
 	sigs: Sig[];
@@ -347,9 +350,14 @@ export class LibraryStore {
 		this.db.prepare("UPDATE library_submissions SET check_pending = ?, check_seq = check_seq + 1, updated_at = ? WHERE id = ?").run(JSON.stringify(run), now, id);
 	}
 
-	/** Check runs waiting to be posted, oldest change first. */
-	pendingChecks(limit: number): { submission: SubmissionRow; seq: number; run: unknown }[] {
-		return (this.db.prepare("SELECT * FROM library_submissions WHERE check_pending IS NOT NULL ORDER BY updated_at, id LIMIT ?").all(limit) as Row[])
+	/**
+	 * Check runs waiting to be posted, oldest change first, for repositories the App still has. One that couldn't be
+	 * posted for a week (the repository deleted, or the App taken off it) is dropped, so stuck runs never crowd out new ones.
+	 */
+	pendingChecks(limit: number, now: number): { submission: SubmissionRow; seq: number; run: unknown }[] {
+		this.db.prepare("UPDATE library_submissions SET check_pending = NULL WHERE check_pending IS NOT NULL AND updated_at < ?").run(now - CHECK_PATIENCE_MS);
+		return (this.db.prepare(`SELECT s.* FROM library_submissions s JOIN library_repos r ON r.id = s.repo_id
+				WHERE s.check_pending IS NOT NULL AND r.removed_at IS NULL ORDER BY s.updated_at, s.id LIMIT ?`).all(limit) as Row[])
 			.map(r => ({ submission: submissionOf(r), seq: Number(r.check_seq), run: parse(r.check_pending) }));
 	}
 

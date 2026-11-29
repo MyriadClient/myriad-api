@@ -418,6 +418,21 @@ test("check runs wait for the private builder, which posts them and reports back
 	assert.equal(library.store.submission(1)?.headSha, head);
 });
 
+test("check runs that can't be posted never crowd out the rest: a removed repository's are skipped, week-old ones dropped", async () => {
+	const { app, advance } = setup();
+	await ready(app);
+	await hook(app, "installation", installation([{ id: 101, full_name: "dev/secret", private: true }, { id: 103, full_name: "dev/other", private: true }]));
+	await hook(app, "release", released(101, "dev/secret", "v1.0.0", true));
+	await hook(app, "release", released(103, "dev/other", "v1.0.0", true));
+	assert.equal((await pendingChecks(app)).length, 2);
+	// The repository is deleted (or the App taken off it): its run can't be posted, so it isn't handed out.
+	await hook(app, "installation_repositories", { action: "removed", installation: { id: 5, account: { id: 200 } }, repositories_removed: [{ id: 101 }] });
+	assert.deepEqual((await pendingChecks(app)).map(p => p.repo.fullName), ["dev/other"]);
+	// A run nobody could post for a week is given up on.
+	advance(8 * 24 * 60 * 60 * 1000);
+	assert.deepEqual(await pendingChecks(app), []);
+});
+
 test("check runs queued the old way are handed to the private builder", async () => {
 	const { app, library, github } = setup();
 	await ready(app);
