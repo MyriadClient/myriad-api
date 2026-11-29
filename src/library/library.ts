@@ -398,6 +398,16 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		return admin(c) ? undefined : c.json({ error: "Not allowed" }, 403);
 	};
 
+	/** The newest jobs (builds, check runs, website deploys): whether each ran, is waiting, or gave up, and why. */
+	app.get("/v1/library/jobs", c => {
+		const no = adminOnly(c);
+		if (no) return no;
+		return c.json(lib.recentJobs(30).map(j => ({
+			id: j.id, kind: j.kind, attempts: j.attempts, state: j.done === 1 ? "done" : j.done === 2 ? "gave up" : "waiting",
+			runAfter: new Date(j.runAfter).toISOString(), error: j.error,
+		})));
+	});
+
 	app.get("/v1/library/pending", c => {
 		const no = adminOnly(c);
 		if (no) return no;

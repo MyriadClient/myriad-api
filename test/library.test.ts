@@ -418,6 +418,19 @@ test("check runs wait for the private builder, which posts them and reports back
 	assert.equal(library.store.submission(1)?.headSha, head);
 });
 
+test("the maintainer can see the job queue, nobody else", async () => {
+	const { app } = setup();
+	await ready(app);
+	await hook(app, "installation", installation([{ id: 101, full_name: "dev/secret", private: true }]));
+	await hook(app, "release", released(101, "dev/secret", "v1.0.0", true));
+	assert.equal((await req(app, "GET", "/v1/library/jobs")).status, 403);
+	assert.equal((await req(app, "GET", "/v1/library/jobs", undefined, CLOSED)).status, 403);
+	const res = await req(app, "GET", "/v1/library/jobs", undefined, ADMIN);
+	assert.equal(res.status, 200);
+	const jobs = await res.json() as { kind: string; state: string; attempts: number; error: string | null }[];
+	assert.ok(jobs.length > 0 && jobs.every(j => ["done", "waiting", "gave up"].includes(j.state)), JSON.stringify(jobs));
+});
+
 test("check runs that can't be posted never crowd out the rest: a removed repository's are skipped, week-old ones dropped", async () => {
 	const { app, advance } = setup();
 	await ready(app);

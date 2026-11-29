@@ -434,6 +434,12 @@ export class LibraryStore {
 			.map(r => ({ id: Number(r.id), kind: String(r.kind), payload: parse(r.payload), attempts: Number(r.attempts) }));
 	}
 
+	/** The newest jobs, done or not, for the maintainer: what ran, what's waiting and the last error of each. */
+	recentJobs(limit: number): { id: number; kind: string; attempts: number; runAfter: number; done: number; error: string | null }[] {
+		return (this.db.prepare("SELECT id, kind, attempts, run_after, done, error FROM library_jobs ORDER BY id DESC LIMIT ?").all(limit) as Row[])
+			.map(r => ({ id: Number(r.id), kind: String(r.kind), attempts: Number(r.attempts), runAfter: Number(r.run_after), done: Number(r.done), error: r.error == null ? null : String(r.error) }));
+	}
+
 	finishJob(id: number): void {
 		this.db.prepare("UPDATE library_jobs SET done = 1 WHERE id = ?").run(id);
 	}
