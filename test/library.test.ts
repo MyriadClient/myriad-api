@@ -431,6 +431,22 @@ test("the maintainer can see the job queue, nobody else", async () => {
 	assert.ok(jobs.length > 0 && jobs.every(j => ["done", "waiting", "gave up"].includes(j.state)), JSON.stringify(jobs));
 });
 
+test("the maintainer's pending list names the listing held for a release's repository, with its revision and build", async () => {
+	const { app } = setup();
+	await ready(app);
+	await hook(app, "installation", installation([{ id: 101, full_name: "dev/secret", private: true }]));
+	// Invite-only, so not in the public index the review tool could read a revision from.
+	const l = listingDoc({ id: "secret-addon", revision: 3, repoId: 101, source: "closed", downloadRepoId: 101 });
+	assert.equal((await req(app, "POST", "/v1/library/approvals", { ...l, doc: { ...l.doc, access: "invite" } }, ADMIN)).status, 200);
+	await hook(app, "release", released(101, "dev/secret", "v1.1.0", true));
+	assert.equal((await req(app, "GET", "/v1/library/pending")).status, 403);
+	const pending = await (await req(app, "GET", "/v1/library/pending", undefined, ADMIN)).json() as
+		{ listing: string | null; listingRevision: number | null; listingBuild: string | null }[];
+	assert.deepEqual(pending.map(p => [p.listing, p.listingRevision, p.listingBuild]), [["secret-addon", 3, BUILD]]);
+	const re = listingDoc({ id: "secret-addon", revision: 3, repoId: 101, source: "closed", downloadRepoId: 101 });
+	assert.equal((await req(app, "POST", "/v1/library/approvals", { ...re, doc: { ...re.doc, access: "invite" } }, ADMIN)).status, 422, "the same revision again");
+});
+
 test("check runs that can't be posted never crowd out the rest: a removed repository's are skipped, week-old ones dropped", async () => {
 	const { app, advance } = setup();
 	await ready(app);
