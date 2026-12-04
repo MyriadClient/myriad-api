@@ -441,8 +441,8 @@ test("the maintainer's pending list names the listing held for a release's repos
 	await hook(app, "release", released(101, "dev/secret", "v1.1.0", true));
 	assert.equal((await req(app, "GET", "/v1/library/pending")).status, 403);
 	const pending = await (await req(app, "GET", "/v1/library/pending", undefined, ADMIN)).json() as
-		{ listing: string | null; listingRevision: number | null; listingBuild: string | null }[];
-	assert.deepEqual(pending.map(p => [p.listing, p.listingRevision, p.listingBuild]), [["secret-addon", 3, BUILD]]);
+		{ listing: string | null; listingRevision: number | null; listingBuild: string | null; listingAccepted: string[] }[];
+	assert.deepEqual(pending.map(p => [p.listing, p.listingRevision, p.listingBuild, p.listingAccepted]), [["secret-addon", 3, BUILD, []]]);
 	const re = listingDoc({ id: "secret-addon", revision: 3, repoId: 101, source: "closed", downloadRepoId: 101 });
 	assert.equal((await req(app, "POST", "/v1/library/approvals", { ...re, doc: { ...re.doc, access: "invite" } }, ADMIN)).status, 422, "the same revision again");
 });
@@ -514,6 +514,11 @@ test("accepted findings need the listing key's signature, for that listing and r
 	const good = [signWith(LISTING, acceptedBytes("good-addon", 1, found))];
 	assert.equal((await req(app, "POST", "/v1/library/approvals", { ...doc, doc: { ...doc.doc, accepted: found, acceptedSignatures: good } }, ADMIN)).status, 200);
 	assert.deepEqual(library.store.listing("good-addon")?.acceptedSigs, good);
+	// The review tool keeps them on the next revision: the pending list names them for a release of that repository.
+	await hook(app, "installation", installation([{ id: 100, full_name: "dev/good-addon", private: false }]));
+	await hook(app, "release", released(100, "dev/good-addon", "v1.1.0", false));
+	const pending = await (await req(app, "GET", "/v1/library/pending", undefined, ADMIN)).json() as { listing: string | null; listingAccepted: string[] }[];
+	assert.deepEqual(pending.map(p => [p.listing, [...p.listingAccepted].sort()]), [["good-addon", [...found].sort()]]);
 });
 
 test("Myriad's reserved ids are only for Myriad's own repositories", async () => {

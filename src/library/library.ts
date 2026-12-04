@@ -430,13 +430,15 @@ export function createLibrary(db: DatabaseSync, config: LibraryConfig, github: G
 		const no = adminOnly(c);
 		if (no) return no;
 		return c.json(lib.submissions(["waiting", "queued", "building", "review", "failed"]).map(s => {
-			// The listing held for this repository, with its revision and build logic: the review tool signs the next
-			// revision, and invite-only listings aren't in the public index it could otherwise read them from.
+			// The listing held for this repository, with its revision, build logic and accepted findings: the review tool
+			// signs the next revision, keeping what was accepted, and invite-only listings aren't in the public index it
+			// could otherwise read them from.
 			const held = lib.listingForRepo(s.repoId);
 			return {
 				id: s.id, status: s.status, builder: s.builder, tag: s.tag, reason: s.reason, assetUrl: s.assetUrl,
 				repo: lib.repo(s.repoId)?.fullName ?? null, repoId: s.repoId, ownerId: lib.repo(s.repoId)?.ownerId ?? null,
 				listing: held?.id ?? null, listingRevision: held?.revision ?? null, listingBuild: held?.build ?? null,
+				listingAccepted: held?.accepted ?? [],
 				report: s.report, created: new Date(s.createdAt).toISOString(),
 			};
 		}));
