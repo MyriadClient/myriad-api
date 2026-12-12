@@ -59,6 +59,20 @@ test("publish, fetch and delete a share", async () => {
 	assert.equal((await get(app, code)).status, 404);
 });
 
+test("format 1 preserves stable ids independently of renamed display labels", async () => {
+	const app = setup();
+	const renamed = structuredClone(share);
+	const module = renamed.modules[0]!;
+	module.view.name = "Flight";
+	module.view.groups[0]!.settings[0]!.name = "Flight Mode";
+	const code = await codeOf(await publish(app, renamed));
+	const stored = (await (await get(app, code)).json() as typeof share).modules[0]!;
+	assert.equal(stored.id, "myriad-essentials:elytra_fly");
+	assert.deepEqual(stored.settings, { general: { type: "Recast" } });
+	assert.equal(stored.view.name, "Flight");
+	assert.equal(stored.view.groups[0]!.settings[0]!.name, "Flight Mode");
+});
+
 test("a protected setting never keeps a value", async () => {
 	const app = setup();
 	const code = await codeOf(await publish(app, share));
