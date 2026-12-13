@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { clientKey, forwardedShape } from "../src/address.ts";
 import { createApp } from "../src/app.ts";
 import type { Config } from "../src/config.ts";
+import { cleanShare, InvalidShare } from "../src/share.ts";
 import { Store } from "../src/db.ts";
 
 const base: Config = {
@@ -57,6 +58,17 @@ test("publish, fetch and delete a share", async () => {
 	assert.equal((await app.request(`/v1/configs/${code}`, { method: "DELETE", headers: { Authorization: "Bearer wrong" } })).status, 403);
 	assert.equal((await app.request(`/v1/configs/${code}`, { method: "DELETE", headers: { Authorization: `Bearer ${deleteKey}` } })).status, 204);
 	assert.equal((await get(app, code)).status, 404);
+});
+
+test("only explicit positive module schema versions survive sharing", async () => {
+	const app = setup();
+	const versioned = (settingsVersion: unknown) => ({ ...share, modules: [{ ...share.modules[0], settingsVersion }] });
+	const code = await codeOf(await publish(app, versioned(3)));
+	const stored = await (await get(app, code)).json() as { modules: { settingsVersion: number }[] };
+	assert.equal(stored.modules[0]!.settingsVersion, 3);
+	for (const version of [0, -1, 1.5, "2", null, 2147483648]) {
+		assert.throws(() => cleanShare(versioned(version)), InvalidShare);
+	}
 });
 
 test("format 1 preserves stable ids independently of renamed display labels", async () => {

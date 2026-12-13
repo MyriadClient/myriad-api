@@ -56,6 +56,12 @@ function module(input: Json, i: number): JsonObject {
 	const id = text(m.id, `modules[${i}].id`, 129);
 	if (!MODULE_ID.test(id)) throw new InvalidShare(`modules[${i}].id is not a module id`);
 	const out: JsonObject = { id, enabled: m.enabled === true, settings: m.settings === undefined ? {} : opaque(m.settings, `modules[${i}].settings`) };
+	if (m.settingsVersion !== undefined) {
+		const version = m.settingsVersion;
+		if (typeof version !== "number" || !Number.isInteger(version) || version < 1 || version > 2147483647)
+			throw new InvalidShare(`modules[${i}].settingsVersion must be a positive integer`);
+		out.settingsVersion = version;
+	}
 	if (m.view !== undefined) out.view = moduleView(object(m.view, `modules[${i}].view`));
 	return out;
 }
